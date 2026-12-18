@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	The app is ad-hoc signed, so it has no Team ID, while the embedded Sparkle.framework
+	carries Sparkle's. The hardened runtime refuses to load a framework from another team
+	unless library validation is off. Remove this once the app is signed with a Developer ID
+	(Xcode then re-signs Sparkle with the same team).
+	-->
+	<key>com.apple.security.cs.disable-library-validation</key>
+	<true/>
+</dict>
+</plist>

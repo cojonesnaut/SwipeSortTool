@@ -1,0 +1,574 @@
+import SwiftUI
+
+/// The draggable card for the current file, with the next file peeking out behind it.
+struct CardStackView: View {
+    @Environment(SortSession.self) private var session
+    @State private var offset: CGSize = .zero
+    @State private var isAnimating = false
+    @State private var stackSize: CGSize = .zero
+    @State private var queued: [Decision] = []
+    /// The stack's frame in its window, to tell whether a trackpad swipe happens over the card.
+    @State private var stackFrame: CGRect = .zero
+    @State private var scroll = ScrollSwipeTracker()
+    @AppStorage(SettingsKey.trackpadSwipeFingers) private var trackpadFingers: TrackpadSwipeFingers = .two
+    @AppStorage(SettingsKey.mouseSwipeFingers) private var mouseFingers: MouseSwipeFingers = .one
+
+    private let threshold: CGFloat = 120
+
+    var body: some View {
+        ZStack {
+            if let next = session.upcoming {
+                CardView(item: next, isFront: false, isLive: false)
+                    .id(next.id)
+                    .scaleEffect(0.93 + 0.07 * dragProgress)
+                    .offset(y: 24 * (1 - dragProgress))
+                    .opacity(0.5 + 0.5 * dragProgress)
+                    .allowsHitTesting(false)
+            }
+
+            if let current = session.current {
+                CardView(item: current, isFront: true, isLive: session.liveItemID == current.id)
+                    .overlay { SwipeIndicator(decision: pendingDecision, progress: dragProgress) }
+                    .offset(offset)
+                    .rotationEffect(.degrees(Double(offset.width) / 26), anchor: .bottom)
+                    .gesture(dragGesture)
+                    .id(current.id)
+            }
+        }
+        .frame(maxWidth: 980, maxHeight: .infinity)
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
+            stackFrame = $0
+            stackSize = $0.size
+        }
+        .background(WindowReader { scroll.window = $0 })
+        .onAppear {
+            installScrollMonitor()
+            startTouchTracking()
+        }
+        .onDisappear {
+            removeScrollMonitor()
+            stopTouchTracking()
+        }
+        .onChange(of: session.swipeRequest) { _, request in
+            if let request { fly(request.decision) }
+        }
+        .onChange(of: session.undoRequest) { _, token in
+            if token != nil { animateUndo() }
+        }
+        .onChange(of: trackpadFingers) { updateTouchDelivery() }
+        .onChange(of: mouseFingers) { updateTouchDelivery() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            updateTouchDelivery()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            updateTouchDelivery()
+        }
+        .task(id: session.current?.id) {
+            for item in session.upcoming(3) where item.kind.usesRenderedPreview {
+                _ = await PreviewCache.shared.image(for: item.url, kind: item.kind, size: .card)
+            }
+        }
+    }
+
+    // MARK: Gesture
+
+    private var dragGesture: some Gesture {
+        DragGesture(minimumDistance: 6)
+            .onChanged { value in
+                guard !isAnimating else { return }
+                offset = value.translation
+            }
+            .onEnded { value in
+                guard !isAnimating else { return }
+                if let decision = decision(moved: value.translation, predicted: value.predictedEndTranslation) {
+                    fly(decision)
+                } else {
+                    withAnimation(.spring(duration: 0.4, bounce: 0.35)) { offset = .zero }
+                }
+            }
+    }
+
+    private func decision(moved: CGSize, predicted: CGSize) -> Decision? {
+        if (moved.height < -threshold || predicted.height < -threshold * 2.4), abs(moved.height) > abs(moved.width) {
+            return .skip
+        }
+        if moved.width > threshold || predicted.width > threshold * 2.6 { return .keep }
+        if moved.width < -threshold || predicted.width < -threshold * 2.6 { return .delete }
+        return nil
+    }
+
+    // MARK: Trackpad and Magic Mouse swipes
+    //
+    // Two fingers on the trackpad and one on the Magic Mouse arrive as scroll events, which
+    // macOS has already recognised as a swipe. Three fingers on the trackpad and two on the
+    // Magic Mouse don't scroll, so those are followed from the fingers' contacts directly.
+    // Settings chooses which of each device moves the card.
+
+    /// Moves the card with a scrolling swipe, as a drag does. A mouse wheel, a swipe outside
+    /// the card, a swipe from a device set to another finger count, and any swipe while a live
+    /// preview is open scroll as usual.
+    private func installScrollMonitor() {
+        guard scroll.monitor == nil else { return }
+        scroll.monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
+            let taken = MainActor.assumeIsolated { takesScroll(event) }
+            return taken ? nil : event
+        }
+    }
+
+    private func removeScrollMonitor() {
+        if let monitor = scroll.monitor { NSEvent.removeMonitor(monitor) }
+        scroll.monitor = nil
+        scroll.state = .idle
+    }
+
+    /// Whether the event was taken for a swipe, so nothing else scrolls with it.
+    private func takesScroll(_ event: NSEvent) -> Bool {
+        // Scrolling caused by fingers that are already moving the card is part of that swipe.
+        if scroll.touchState == .tracking {
+            return true
+        }
+        // The glide after a swipe this view took belongs to that swipe.
+        if !event.momentumPhase.isEmpty {
+            return scroll.ownsMomentum
+        }
+        // A mouse wheel has no phase, and fingers merely resting on the trackpad report mayBegin.
+        guard event.hasPreciseScrollingDeltas, !event.phase.isEmpty, !event.phase.contains(.mayBegin) else {
+            return false
+        }
+
+        // Synthesized events can carry no time; fall back to the clock.
+        let now = event.timestamp > 0 ? event.timestamp : ProcessInfo.processInfo.systemUptime
+
+        if event.phase.contains(.began) {
+            scroll.ownsMomentum = false
+            guard scrollSwipesAllowed(), startsOverCard(event) else {
+                scroll.state = .passThrough
+                return false
+            }
+            scroll.ownsMomentum = true
+            scroll.state = isAnimating ? .ignoring : .tracking
+            scroll.velocity = .zero
+            scroll.lastChange = now
+        }
+
+        let ends = event.phase.contains(.ended) || event.phase.contains(.cancelled)
+        switch scroll.state {
+        case .idle, .passThrough:
+            if ends { scroll.state = .idle }
+            return false
+        case .ignoring:
+            if ends { scroll.state = .idle }
+            return true
+        case .tracking:
+            break
+        }
+
+        if event.phase.contains(.began) || event.phase.contains(.changed) {
+            // Follow the fingers whichever way the scroll direction is set.
+            let sign: CGFloat = event.isDirectionInvertedFromDevice ? 1 : -1
+            let delta = CGSize(width: event.scrollingDeltaX * sign, height: event.scrollingDeltaY * sign)
+            let elapsed = max(now - scroll.lastChange, 1.0 / 240)
+            scroll.lastChange = now
+            scroll.velocity = CGSize(
+                width: scroll.velocity.width * 0.6 + delta.width / elapsed * 0.4,
+                height: scroll.velocity.height * 0.6 + delta.height / elapsed * 0.4
+            )
+            if !isAnimating {
+                offset = CGSize(width: offset.width + delta.width, height: offset.height + delta.height)
+            }
+        }
+
+        if ends {
+            scroll.state = .idle
+            // Fingers held still before lifting carry no speed.
+            if now - scroll.lastChange > 0.08 { scroll.velocity = .zero }
+            finishScrollSwipe(cancelled: event.phase.contains(.cancelled))
+        }
+        return true
+    }
+
+    /// Whether the device scrolling now is set to swipe with the fingers that scroll: two on
+    /// the trackpad, one on the Magic Mouse. The device is told by which one has fingers on it.
+    private func scrollSwipesAllowed() -> Bool {
+        let touches = TouchDevices.shared
+        let either = trackpadFingers == .two || mouseFingers == .one
+        guard touches.isListening else { return either }
+        if touches.fingers(on: .trackpad) > 0 { return trackpadFingers == .two }
+        if touches.fingers(on: .magicMouse) > 0 { return mouseFingers == .one }
+        return either
+    }
+
+    private func startsOverCard(_ event: NSEvent) -> Bool {
+        guard let window = scroll.window, event.window === window else { return false }
+        return isOverCard(event.locationInWindow, in: window)
+    }
+
+    /// Whether `point`, in `window`'s coordinates, is over the card while it can be swiped.
+    private func isOverCard(_ point: NSPoint, in window: NSWindow) -> Bool {
+        guard session.phase == .sorting, session.current != nil, !session.isCurrentLive,
+              window.attachedSheet == nil, let content = window.contentView else { return false }
+        let local = content.convert(point, from: nil)
+        let topLeft = CGPoint(x: local.x, y: content.isFlipped ? local.y : content.bounds.height - local.y)
+        return stackFrame.contains(topLeft)
+    }
+
+    // MARK: Swipes followed from finger contacts
+
+    private func startTouchTracking() {
+        TouchDevices.shared.onFrame = { frame in handleTouchFrame(frame) }
+        TouchDevices.shared.startListening()
+        updateTouchDelivery()
+    }
+
+    /// Sends finger frames to this view only from devices that move the card by their
+    /// contacts, and only while the app is in front, since a swipe can only start then.
+    /// Swipes by scrolling need just the finger count, which is kept up to date regardless.
+    private func updateTouchDelivery() {
+        var kinds: Set<TouchDevices.Kind> = []
+        if NSApp.isActive {
+            if contactFingers(on: .trackpad) != nil { kinds.insert(.trackpad) }
+            if contactFingers(on: .magicMouse) != nil { kinds.insert(.magicMouse) }
+        }
+        TouchDevices.shared.deliverFrames(from: kinds)
+        // A swipe cut off here never sees its fingers lift, so it is called off.
+        if scroll.touchState != .idle, !kinds.contains(scroll.touchKind) {
+            if scroll.touchState == .tracking { endTouchSwipe(decide: false) }
+            scroll.touchState = .idle
+        }
+    }
+
+    private func stopTouchTracking() {
+        TouchDevices.shared.onFrame = nil
+        TouchDevices.shared.stopListening()
+        scroll.touchState = .idle
+    }
+
+    /// The fingers that move the card on `kind` when they are followed from contacts, or nil
+    /// when that device swipes by scrolling instead.
+    private func contactFingers(on kind: TouchDevices.Kind) -> Int? {
+        switch kind {
+        case .trackpad: trackpadFingers == .three ? 3 : nil
+        case .magicMouse: mouseFingers == .two ? 2 : nil
+        }
+    }
+
+    /// Points the card moves for each millimetre the fingers move.
+    private func pointsPerMillimetre(on kind: TouchDevices.Kind) -> CGFloat {
+        kind == .trackpad ? 5 : 6
+    }
+
+    /// Whether fingers on a device may start moving the card: this window is in front, no
+    /// button is held, and the pointer is over the card.
+    private func touchSwipeCanStart() -> Bool {
+        guard NSApp.isActive, NSEvent.pressedMouseButtons == 0,
+              let window = scroll.window, window.isKeyWindow else { return false }
+        return isOverCard(window.mouseLocationOutsideOfEventStream, in: window)
+    }
+
+    private func handleTouchFrame(_ frame: TouchDevices.Frame) {
+        // Another device is already moving the card.
+        if scroll.touchState != .idle, scroll.touchKind != frame.kind { return }
+        guard let required = contactFingers(on: frame.kind) else {
+            if scroll.touchState == .tracking { endTouchSwipe(decide: false) }
+            scroll.touchState = .idle
+            return
+        }
+        let contacts = frame.contacts
+        let ids = Set(contacts.map(\.id))
+
+        switch scroll.touchState {
+        case .idle:
+            guard contacts.count == required, touchSwipeCanStart() else { return }
+            scroll.touchKind = frame.kind
+            scroll.touchStart = Dictionary(contacts.map { ($0.id, CGPoint(x: $0.x, y: $0.y)) }) { first, _ in first }
+            scroll.touchState = isAnimating ? .ignoring : .candidate
+
+        case .ignoring:
+            if contacts.count < required { scroll.touchState = .idle }
+
+        case .candidate:
+            guard contacts.count == required, ids == Set(scroll.touchStart.keys), NSEvent.pressedMouseButtons == 0 else {
+                scroll.touchState = contacts.count < required ? .idle : .ignoring
+                return
+            }
+            switch movement(of: contacts, on: frame) {
+            case .resting:
+                break
+            case .apart:
+                // A pinch, or fingers moving their own ways: not a swipe.
+                scroll.touchState = .ignoring
+            case .together(let moved):
+                guard !isAnimating, touchSwipeCanStart() else {
+                    scroll.touchState = .ignoring
+                    return
+                }
+                let scale = pointsPerMillimetre(on: frame.kind)
+                offset = CGSize(width: moved.width * scale, height: -moved.height * scale)
+                scroll.touchLast = centroid(of: contacts)
+                scroll.lastChange = frame.timestamp
+                scroll.velocity = .zero
+                scroll.touchState = .tracking
+            }
+
+        case .tracking:
+            guard contacts.count == required, ids == Set(scroll.touchStart.keys) else {
+                // Lifting the fingers ends the swipe; adding one calls it off.
+                endTouchSwipe(decide: contacts.count < required)
+                scroll.touchState = contacts.count < required ? .idle : .ignoring
+                return
+            }
+            let center = centroid(of: contacts)
+            let scale = pointsPerMillimetre(on: frame.kind)
+            let delta = CGSize(
+                width: (center.x - scroll.touchLast.x) * frame.surface.width * scale,
+                height: -(center.y - scroll.touchLast.y) * frame.surface.height * scale
+            )
+            scroll.touchLast = center
+            let elapsed = max(frame.timestamp - scroll.lastChange, 1.0 / 240)
+            scroll.lastChange = frame.timestamp
+            scroll.velocity = CGSize(
+                width: scroll.velocity.width * 0.6 + delta.width / elapsed * 0.4,
+                height: scroll.velocity.height * 0.6 + delta.height / elapsed * 0.4
+            )
+            if !isAnimating {
+                offset = CGSize(width: offset.width + delta.width, height: offset.height + delta.height)
+            }
+        }
+    }
+
+    private enum Movement {
+        /// Too little to tell a swipe from fingers resting on the surface.
+        case resting
+        /// Every finger moved the same way, by this many millimetres on average (y going up).
+        case together(CGSize)
+        case apart
+    }
+
+    /// How the fingers moved since they landed. Fingers that merely rest on a Magic Mouse while
+    /// it is held stay `resting`, so holding the mouse never moves the card.
+    private func movement(of contacts: [TouchDevices.Contact], on frame: TouchDevices.Frame) -> Movement {
+        let moves = contacts.compactMap { contact -> CGSize? in
+            guard let start = scroll.touchStart[contact.id] else { return nil }
+            return CGSize(width: (contact.x - start.x) * frame.surface.width,
+                          height: (contact.y - start.y) * frame.surface.height)
+        }
+        guard !moves.isEmpty else { return .resting }
+        let mean = CGSize(width: moves.map(\.width).reduce(0, +) / CGFloat(moves.count),
+                          height: moves.map(\.height).reduce(0, +) / CGFloat(moves.count))
+        let meanLength = hypot(mean.width, mean.height)
+        let longest = moves.map { hypot($0.width, $0.height) }.max() ?? 0
+        guard longest >= 2.5 else { return .resting }
+        let agree = moves.allSatisfy { move in
+            let length = hypot(move.width, move.height)
+            guard length >= 1, meanLength > 0 else { return false }
+            return (move.width * mean.width + move.height * mean.height) / (length * meanLength) > 0.7
+        }
+        return agree ? .together(mean) : .apart
+    }
+
+    private func centroid(of contacts: [TouchDevices.Contact]) -> CGPoint {
+        let count = CGFloat(max(contacts.count, 1))
+        return CGPoint(x: contacts.reduce(0) { $0 + $1.x } / count, y: contacts.reduce(0) { $0 + $1.y } / count)
+    }
+
+    private func endTouchSwipe(decide: Bool) {
+        // Fingers held still before lifting carry no speed.
+        if ProcessInfo.processInfo.systemUptime - scroll.lastChange > 0.08 { scroll.velocity = .zero }
+        finishScrollSwipe(cancelled: !decide)
+    }
+
+    private func finishScrollSwipe(cancelled: Bool) {
+        guard !isAnimating else { return }
+        let predicted = CGSize(
+            width: offset.width + scroll.velocity.width * 0.25,
+            height: offset.height + scroll.velocity.height * 0.25
+        )
+        if !cancelled, let decision = decision(moved: offset, predicted: predicted) {
+            fly(decision)
+        } else {
+            withAnimation(.spring(duration: 0.4, bounce: 0.35)) { offset = .zero }
+        }
+    }
+
+    private var pendingDecision: Decision? {
+        if offset.height < -20, -offset.height > abs(offset.width) { return .skip }
+        if offset.width > 20 { return .keep }
+        if offset.width < -20 { return .delete }
+        return nil
+    }
+
+    private var dragProgress: CGFloat {
+        let distance = max(abs(offset.width), -offset.height)
+        return min(max(distance / threshold, 0), 1)
+    }
+
+    // MARK: Animations
+
+    private func flyTarget(for decision: Decision) -> CGSize {
+        let width = max(stackSize.width, 700) * 1.35
+        let height = max(stackSize.height, 600) * 1.35
+        switch decision {
+        case .keep: return CGSize(width: width, height: offset.height + 60)
+        case .delete: return CGSize(width: -width, height: offset.height + 60)
+        case .skip: return CGSize(width: offset.width, height: -height)
+        }
+    }
+
+    private func fly(_ decision: Decision) {
+        guard session.current != nil else { return }
+        // Decisions made while a card is still flying are queued, so fast key presses aren't lost.
+        guard !isAnimating else {
+            queued.append(decision)
+            return
+        }
+        isAnimating = true
+        withAnimation(.easeIn(duration: queued.isEmpty ? 0.24 : 0.14)) {
+            offset = flyTarget(for: decision)
+        } completion: {
+            let succeeded = session.decide(decision)
+            if succeeded {
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) { offset = .zero }
+            } else {
+                queued.removeAll()
+                withAnimation(.spring(duration: 0.45, bounce: 0.3)) { offset = .zero }
+            }
+            isAnimating = false
+            if !queued.isEmpty {
+                let next = queued.removeFirst()
+                if session.current != nil { fly(next) } else { queued.removeAll() }
+            }
+        }
+    }
+
+    /// Brings the previous card back in from the side it left.
+    private func animateUndo() {
+        guard !isAnimating else { return }
+        guard let decision = session.lastUndoableDecision else {
+            session.undo()
+            return
+        }
+        isAnimating = true
+        let start = flyTarget(for: decision)
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        let undone = withTransaction(transaction) { () -> Bool in
+            guard session.undo() else { return false }
+            offset = start
+            return true
+        }
+        guard undone else {
+            isAnimating = false
+            return
+        }
+        DispatchQueue.main.async {
+            withAnimation(.spring(duration: 0.45, bounce: 0.22)) {
+                offset = .zero
+            } completion: {
+                isAnimating = false
+            }
+        }
+    }
+}
+
+/// The colored stamp that appears while dragging a card.
+private struct SwipeIndicator: View {
+    let decision: Decision?
+    let progress: CGFloat
+
+    var body: some View {
+        ZStack {
+            if let decision {
+                RoundedRectangle(cornerRadius: CardView.cornerRadius, style: .continuous)
+                    .fill(decision.tint.opacity(0.3 * progress))
+
+                Label(decision.stamp, systemImage: decision.symbol)
+                    .font(.system(size: 30, weight: .heavy, design: .rounded))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 26)
+                    .padding(.vertical, 14)
+                    .glassEffect(.regular.tint(decision.tint.opacity(0.8)), in: .capsule)
+                    .scaleEffect(0.75 + 0.25 * progress)
+                    .rotationEffect(.degrees(rotation(for: decision)))
+                    .opacity(progress)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment(for: decision))
+                    .padding(44)
+            }
+        }
+        .allowsHitTesting(false)
+    }
+
+    private func alignment(for decision: Decision) -> Alignment {
+        switch decision {
+        case .keep: .topLeading
+        case .delete: .topTrailing
+        case .skip: .center
+        }
+    }
+
+    private func rotation(for decision: Decision) -> Double {
+        switch decision {
+        case .keep: -12
+        case .delete: 12
+        case .skip: 0
+        }
+    }
+}
+
+/// What the card stack remembers of a two-finger swipe in progress.
+private final class ScrollSwipeTracker {
+    enum State {
+        case idle
+        /// Moving the card.
+        case tracking
+        /// Begun while a card was flying away; taken, but ignored.
+        case ignoring
+        /// Begun elsewhere; left to whatever is under the pointer.
+        case passThrough
+    }
+
+    /// A swipe followed from finger contacts rather than scrolling.
+    enum TouchState {
+        case idle
+        /// The right number of fingers are down; waiting to see whether they move together.
+        case candidate
+        /// Moving the card.
+        case tracking
+        /// Fingers that aren't a swipe; ignored until enough lift.
+        case ignoring
+    }
+
+    var monitor: Any?
+    weak var window: NSWindow?
+    var state = State.idle
+    var touchState = TouchState.idle
+    var touchKind = TouchDevices.Kind.trackpad
+    /// Where each finger landed, by contact.
+    var touchStart: [Int32: CGPoint] = [:]
+    var touchLast = CGPoint.zero
+    var ownsMomentum = false
+    var velocity = CGSize.zero
+    var lastChange: TimeInterval = 0
+}
+
+/// Reports the window a view is in.
+private struct WindowReader: NSViewRepresentable {
+    let onChange: (NSWindow?) -> Void
+
+    func makeNSView(context: Context) -> NSView { Reader(onChange: onChange) }
+    func updateNSView(_ view: NSView, context: Context) {}
+
+    private final class Reader: NSView {
+        let onChange: (NSWindow?) -> Void
+        init(onChange: @escaping (NSWindow?) -> Void) {
+            self.onChange = onChange
+            super.init(frame: .zero)
+        }
+        required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            onChange(window)
+        }
+    }
+}

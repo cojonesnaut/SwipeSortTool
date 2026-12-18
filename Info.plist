@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Merged with the keys Xcode generates from the build settings. -->
+
+	<!-- Where Sparkle looks for updates: the appcast attached to the latest GitHub release. -->
+	<key>SUFeedURL</key>
+	<string>https://github.com/cojonesnaut/SwipeSortTool/releases/latest/download/appcast.xml</string>
+
+	<!-- Verifies that updates were signed with the maintainer's private EdDSA key. -->
+	<key>SUPublicEDKey</key>
+	<string>c5pYXLf5/VyXkVasVRMdxOcqiv6vB8Q59pQhK3DoiSg=</string>
+</dict>
+</plist>

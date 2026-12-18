@@ -1,0 +1,58 @@
+{
+  "fill": {
+    "automatic-gradient": "display-p3:0.32157,0.30196,0.92157,1.00000"
+  },
+  "groups": [
+    {
+      "layers": [
+        {
+          "glass": false,
+          "image-name": "check.png",
+          "name": "check"
+        },
+        {
+          "glass": true,
+          "image-name": "card-front.png",
+          "name": "card-front"
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.5
+      },
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.08
+      }
+    },
+    {
+      "layers": [
+        {
+          "glass": true,
+          "image-name": "card-keep.png",
+          "name": "card-keep"
+        },
+        {
+          "glass": true,
+          "image-name": "card-trash.png",
+          "name": "card-trash"
+        }
+      ],
+      "shadow": {
+        "kind": "layer-color",
+        "opacity": 0.6
+      },
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.35
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": [
+      "macOS"
+    ]
+  }
+}
