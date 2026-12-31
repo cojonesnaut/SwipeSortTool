@@ -4,7 +4,8 @@ Sort any folder on your Mac one file at a time with a swipe, and find duplicate 
 
 Go through a folder card by card. Keep what matters, send the rest to the Trash, and set aside anything you're not sure about.
 
-- **Swipe to decide:** right to keep, left to move to the Trash, up to decide later. Works with the trackpad, Magic Mouse, arrow keys or the buttons under the card.
+- **Swipe to decide:** right to keep, left to move to the Trash, up to decide later, down to move to a folder. Works with the trackpad, Magic Mouse, arrow keys or the buttons under the card.
+- **File as you go:** pin up to nine folders under the card and send files to them with the keys 1 to 9, a click, or a swipe down for the one you used last. A file already there with the same name is never replaced.
 - **See what you're sorting:** live previews of images, video, audio, PDFs and text, with Quick Look for everything else.
 - **Find duplicates:** files are matched by their contents, not their names.
 - **Nothing is lost:** undo any decision, and removed files go to the Trash, so you can put them back until you empty it.

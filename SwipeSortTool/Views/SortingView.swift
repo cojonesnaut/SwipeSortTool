@@ -19,6 +19,7 @@ struct SortingView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .animation(.spring(duration: 0.4), value: session.current == nil)
 
+            FolderBar()
             ActionBar()
         }
         .padding(.horizontal, 28)
@@ -48,6 +49,7 @@ private struct ProgressHeader: View {
                 StatChip(decision: .keep, count: session.kept.count)
                 StatChip(decision: .delete, count: session.trashed.count)
                 StatChip(decision: .skip, count: session.skipped.count)
+                StatChip(decision: .move, count: session.moved.count)
             }
             ProgressView(value: session.progress)
                 .progressViewStyle(.linear)

@@ -10,6 +10,7 @@ struct SwipeSortToolApp: App {
             ContentView()
                 .environment(session)
                 .frame(minWidth: 860, minHeight: 680)
+                .onAppear { appDelegate.session = session }
         }
         .defaultSize(width: 1120, height: 860)
         .windowToolbarStyle(.unified)
@@ -18,8 +19,25 @@ struct SwipeSortToolApp: App {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    weak var session: SortSession?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         Updater.shared.start()
+    }
+
+    /// Waits for a file still on its way to another disk, so no half-copied file is left there.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let move = session?.fileMove else { return .terminateNow }
+        // AppKit now waits in a run loop of its own, perhaps with the main queue held up, so the
+        // answer goes through the run loop.
+        Task.detached {
+            _ = await move.result
+            RunLoop.main.perform(inModes: [.common, .modalPanel]) {
+                MainActor.assumeIsolated { NSApp.reply(toApplicationShouldTerminate: true) }
+            }
+            CFRunLoopWakeUp(CFRunLoopGetMain())
+        }
+        return .terminateLater
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -62,6 +80,17 @@ struct SortCommands: Commands {
                 .keyboardShortcut(.leftArrow, modifiers: [])
             Button("Decide Later") { session.requestSwipe(.skip) }
                 .keyboardShortcut(.upArrow, modifiers: [])
+            Button("Move to Last Folder Used") { session.requestSwipe(.move) }
+                .keyboardShortcut(.downArrow, modifiers: [])
+            Menu("Move to Folder") {
+                ForEach(Array(session.pinnedFolders.enumerated()), id: \.element) { index, folder in
+                    Button(folder.lastPathComponent) { session.requestMove(to: folder) }
+                        .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: [])
+                }
+                Divider()
+                Button("Pin Folder…") { session.choosePinnedFolders() }
+                    .disabled(!session.canPinMore)
+            }
             Divider()
             Button("Toggle Live Preview") { session.toggleLivePreview() }
                 .keyboardShortcut(.space, modifiers: [])

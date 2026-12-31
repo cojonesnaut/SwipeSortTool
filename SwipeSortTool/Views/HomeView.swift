@@ -252,10 +252,11 @@ private struct HowItWorks: View {
             HStack(spacing: 14) {
                 tile(decision: .delete, key: "←", gesture: "Swipe left", detail: "Moves the file to the Trash")
                 tile(decision: .skip, key: "↑", gesture: "Swipe up", detail: "Set it aside to review at the end")
+                tile(decision: .move, key: "↓", gesture: "Swipe down", detail: "Files it in a folder you pin")
                 tile(decision: .keep, key: "→", gesture: "Swipe right", detail: "Leaves the file where it is")
             }
         }
-        .frame(maxWidth: 760)
+        .frame(maxWidth: 900)
     }
 
     private func tile(decision: Decision, key: String, gesture: String, detail: String) -> some View {

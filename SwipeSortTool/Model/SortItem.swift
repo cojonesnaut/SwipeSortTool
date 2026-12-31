@@ -6,12 +6,15 @@ enum Decision: String, Sendable, Hashable {
     case keep
     case delete
     case skip
+    /// Moved into one of the pinned folders.
+    case move
 
     var title: String {
         switch self {
         case .keep: "Keep"
         case .delete: "Trash"
         case .skip: "Later"
+        case .move: "Move"
         }
     }
 
@@ -20,6 +23,7 @@ enum Decision: String, Sendable, Hashable {
         case .keep: "KEEP"
         case .delete: "TRASH"
         case .skip: "LATER"
+        case .move: "MOVE"
         }
     }
 
@@ -28,6 +32,7 @@ enum Decision: String, Sendable, Hashable {
         case .keep: "checkmark"
         case .delete: "trash"
         case .skip: "clock"
+        case .move: "folder"
         }
     }
 }

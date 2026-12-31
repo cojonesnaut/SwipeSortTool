@@ -28,25 +28,39 @@ final class SortSession {
         var id: UUID { item.id }
     }
 
+    /// A file moved into a pinned folder.
+    struct MovedFile: Identifiable {
+        let item: SortItem
+        let folder: URL
+        /// Where the file is now, used to put it back.
+        let url: URL
+        var id: UUID { item.id }
+    }
+
     enum HistoryEntry {
         case decision(SortItem, Decision, trashURL: URL?)
+        case moved(MovedFile)
         case beganReview(queue: [SortItem], skipped: [SortItem])
     }
 
     /// Asks the card stack to animate a card away before the decision is recorded.
     struct SwipeRequest: Equatable {
         let decision: Decision
+        /// For a move, the folder asked for; nil means wherever a swipe down goes.
+        var folder: URL? = nil
         let token = UUID()
     }
 
     enum RestoreError: LocalizedError {
         case missing(String)
+        case missingFromFolder(String, folder: String)
         case occupied(String)
         case noTrashLocation(String)
 
         var errorDescription: String? {
             switch self {
             case .missing(let name): "“\(name)” is no longer in the Trash. It may have been emptied."
+            case let .missingFromFolder(name, folder): "“\(name)” is no longer in “\(folder)”, so it can’t be put back."
             case .occupied(let name): "A file named “\(name)” already exists in its original folder."
             case .noTrashLocation(let name): "The Trash location of “\(name)” is unknown, so it can’t be put back automatically. Use Put Back in Finder’s Trash."
             }
@@ -65,10 +79,19 @@ final class SortSession {
     private(set) var kept: [SortItem] = []
     private(set) var trashed: [TrashedFile] = []
     private(set) var skipped: [SortItem] = []
+    private(set) var moved: [MovedFile] = []
     private(set) var history: [HistoryEntry] = []
     private(set) var totalFiles = 0
     private(set) var pass = 1
     private(set) var recentFolders: [URL] = []
+
+    /// The folders files can be moved to, in the order of the number keys.
+    private(set) var pinnedFolders: [URL] = []
+    private var lastMoveFolder: URL?
+    /// The move under way. Going to another disk copies the file, which can take a while.
+    private(set) var fileMove: Task<Void, Error>?
+    /// What that move is doing, to show when it takes long.
+    private(set) var fileMoveStatus = ""
 
     private(set) var scanKind: ScanKind = .sort
     private(set) var duplicateProgress: DuplicateProgress?
@@ -89,6 +112,7 @@ final class SortSession {
 
     init() {
         recentFolders = Self.loadRecents()
+        pinnedFolders = Self.loadPinned()
     }
 
     // MARK: Derived values
@@ -102,17 +126,22 @@ final class SortSession {
     var remaining: Int { max(queue.count - position, 0) }
     var keptBytes: Int64 { kept.reduce(0) { $0 + $1.size } }
     var trashedBytes: Int64 { trashed.reduce(0) { $0 + $1.item.size } }
+    var movedBytes: Int64 { moved.reduce(0) { $0 + $1.item.size } }
     var skippedBytes: Int64 { skipped.reduce(0) { $0 + $1.size } }
     /// Files set aside plus any not reached when the session was finished early.
     var leftForLater: [SortItem] { skipped + Array(queue.dropFirst(position)) }
     var leftForLaterBytes: Int64 { leftForLater.reduce(0) { $0 + $1.size } }
-    var canUndo: Bool { (phase == .sorting || phase == .summary) && !history.isEmpty }
+    var isMovingFile: Bool { fileMove != nil }
+    var canUndo: Bool { (phase == .sorting || phase == .summary) && !history.isEmpty && !isMovingFile }
     var canReviewSkipped: Bool { phase == .sorting && current == nil && !skipped.isEmpty }
     var isCurrentLive: Bool { current.map { $0.id == liveItemID } ?? false }
 
     var lastUndoableDecision: Decision? {
-        if case let .decision(_, decision, _)? = history.last { return decision }
-        return nil
+        switch history.last {
+        case let .decision(_, decision, _): decision
+        case .moved: .move
+        case .beganReview, nil: nil
+        }
     }
 
     // MARK: Opening
@@ -138,7 +167,7 @@ final class SortSession {
     func findDuplicates() { chooseFolder(for: .duplicates) }
 
     func open(_ urls: [URL], demo: Bool = false, for kind: ScanKind = .sort) {
-        guard !urls.isEmpty else { return }
+        guard !urls.isEmpty, !isMovingFile else { return }
         cancelScan()
         resetSortState()
         resetDuplicates()
@@ -232,6 +261,7 @@ final class SortSession {
     }
 
     func startDemo(for kind: ScanKind = .sort) {
+        guard !isMovingFile else { return }
         cancelScan()
         resetSortState()
         resetDuplicates()
@@ -254,6 +284,7 @@ final class SortSession {
     }
 
     func goHome() {
+        guard !isMovingFile else { return }
         cancelScan()
         resetSortState()
         resetDuplicates()
@@ -272,6 +303,7 @@ final class SortSession {
         kept = []
         trashed = []
         skipped = []
+        moved = []
         history = []
         totalFiles = 0
         pass = 1
@@ -292,16 +324,23 @@ final class SortSession {
 
     // MARK: Deciding
 
+    /// Whether the keys and buttons act on the current card. They don't while something else is
+    /// in front, where the same keys may be typing a name or moving through a list.
+    private var takesRequests: Bool {
+        phase == .sorting && current != nil && !showSettings && errorMessage == nil && NSApp.modalWindow == nil
+    }
+
     /// Asks the card stack to animate the current card away, then record the decision.
     func requestSwipe(_ decision: Decision) {
-        guard phase == .sorting, current != nil else { return }
+        guard takesRequests else { return }
         swipeRequest = SwipeRequest(decision: decision)
     }
 
-    /// Records a decision for the current file and moves to the next one.
+    /// Records a decision for the current file and goes on to the next one.
+    /// Moving to a folder goes through `moveCurrent(to:)` instead.
     @discardableResult
     func decide(_ decision: Decision) -> Bool {
-        guard phase == .sorting, let item = current else { return false }
+        guard phase == .sorting, !isMovingFile, let item = current else { return false }
         var trashURL: URL?
 
         switch decision {
@@ -319,15 +358,21 @@ final class SortSession {
                 errorMessage = "“\(item.name)” couldn’t be moved to the Trash. \(error.localizedDescription)"
                 return false
             }
+        case .move:
+            return false
         }
 
-        history.append(.decision(item, decision, trashURL: trashURL))
+        advance(recording: .decision(item, decision, trashURL: trashURL))
+        return true
+    }
+
+    private func advance(recording entry: HistoryEntry) {
+        history.append(entry)
         position += 1
         liveItemID = nil
         if current == nil && skipped.isEmpty {
             phase = .summary
         }
-        return true
     }
 
     /// Undo with an animation when a card is on screen, otherwise right away.
@@ -336,13 +381,13 @@ final class SortSession {
         if phase == .sorting, current != nil, lastUndoableDecision != nil {
             undoRequest = UUID()
         } else {
-            undo()
+            Task { await undo() }
         }
     }
 
-    /// Reverses the most recent decision. Files sent to the Trash are put back.
+    /// Reverses the most recent decision. Files sent to the Trash or a folder are put back.
     @discardableResult
-    func undo() -> Bool {
+    func undo() async -> Bool {
         guard canUndo, let entry = history.last else { return false }
 
         switch entry {
@@ -360,7 +405,22 @@ final class SortSession {
                     return false
                 }
                 trashed.removeAll { $0.item.id == item.id }
+            case .move:
+                break
             }
+            position = max(position - 1, 0)
+
+        case let .moved(file):
+            do {
+                try await runFileMove("Putting “\(file.item.name)” back…") {
+                    try Self.putBack(file.item, from: file.url,
+                                     ifMissing: .missingFromFolder(file.item.name, folder: file.folder.lastPathComponent))
+                }
+            } catch {
+                errorMessage = error.localizedDescription
+                return false
+            }
+            moved.removeAll { $0.id == file.id }
             position = max(position - 1, 0)
 
         case let .beganReview(previousQueue, previousSkipped):
@@ -378,7 +438,7 @@ final class SortSession {
 
     /// Starts another pass over the files that were set aside.
     func reviewSkipped() {
-        guard canReviewSkipped else { return }
+        guard canReviewSkipped, !isMovingFile else { return }
         history.append(.beganReview(queue: queue, skipped: skipped))
         queue = skipped
         skipped = []
@@ -388,17 +448,151 @@ final class SortSession {
     }
 
     func finish() {
-        guard phase == .sorting else { return }
+        guard phase == .sorting, !isMovingFile else { return }
         liveItemID = nil
         phase = .summary
     }
 
+    // MARK: Moving to a folder
+
+    /// Where a swipe down goes: the folder used last, or the first one pinned.
+    var moveTarget: URL? {
+        if let lastMoveFolder, pinnedFolders.contains(lastMoveFolder) { return lastMoveFolder }
+        return pinnedFolders.first
+    }
+
+    /// Asks the card stack to send the current card to `folder`.
+    func requestMove(to folder: URL) {
+        guard takesRequests else { return }
+        swipeRequest = SwipeRequest(decision: .move, folder: folder)
+    }
+
+    /// Whether the current file can go to `folder`. Says why when it can't.
+    func checkMove(to folder: URL) -> Bool {
+        guard phase == .sorting, !isMovingFile, let item = current else { return false }
+        let name = folder.lastPathComponent
+        if !Self.isFolder(folder) {
+            errorMessage = "The folder “\(name)” can’t be found. It may have been moved or renamed, or its disk isn’t connected."
+        } else if item.url.deletingLastPathComponent().resolvingSymlinksInPath().path == folder.resolvingSymlinksInPath().path {
+            errorMessage = "“\(item.name)” is already in “\(name)”."
+        } else if FileManager.default.fileExists(atPath: folder.appending(path: item.name).path) {
+            errorMessage = "“\(name)” already has a file named “\(item.name)”, so this one was left where it is."
+        } else {
+            return true
+        }
+        return false
+    }
+
+    /// Moves the current file into `folder` and goes on to the next one. A file already there
+    /// with the same name is never replaced.
+    func moveCurrent(to folder: URL) async -> Bool {
+        guard checkMove(to: folder), let item = current else { return false }
+        let destination = folder.appending(path: item.name, directoryHint: .notDirectory)
+        do {
+            try await runFileMove("Moving “\(item.name)” to “\(folder.lastPathComponent)”…") {
+                try FileManager.default.moveItem(at: item.url, to: destination)
+            }
+        } catch {
+            errorMessage = "“\(item.name)” couldn’t be moved to “\(folder.lastPathComponent)”. \(error.localizedDescription)"
+            return false
+        }
+        let file = MovedFile(item: item, folder: folder, url: destination)
+        moved.append(file)
+        lastMoveFolder = folder
+        advance(recording: .moved(file))
+        return true
+    }
+
+    /// Runs a move off the main thread. Until it ends the session stays where it is.
+    private func runFileMove(_ status: String, _ move: @escaping @Sendable () throws -> Void) async throws {
+        let task = Task.detached(priority: .userInitiated) { try move() }
+        fileMoveStatus = status
+        fileMove = task
+        defer { fileMove = nil }
+        try await task.value
+    }
+
+    // MARK: Pinned folders
+
+    /// One for each of the number keys 1 to 9.
+    static let maximumPins = 9
+    private static let pinnedKey = "pinnedFolders"
+
+    var canPinMore: Bool { pinnedFolders.count < Self.maximumPins }
+
+    /// Asks for folders to pin.
+    func choosePinnedFolders() {
+        for url in askForPins(multiple: true, prompt: "Pin", message: "Choose folders to move files to while sorting.") {
+            pin(url)
+        }
+    }
+
+    /// Asks for a first folder to pin, then moves the current file there.
+    func choosePinnedFolderForCurrent() {
+        guard phase == .sorting, let item = current else { return }
+        let chosen = askForPins(multiple: false, prompt: "Pin and Move",
+                                message: "Choose a folder for “\(item.name)”. It stays pinned under the card for the next files.")
+        if let url = chosen.first, let folder = pin(url), current?.id == item.id {
+            requestMove(to: folder)
+        }
+    }
+
+    private func askForPins(multiple: Bool, prompt: String, message: String) -> [URL] {
+        guard canPinMore else {
+            errorMessage = "You can pin up to \(Self.maximumPins) folders. Unpin one first."
+            return []
+        }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = multiple
+        panel.prompt = prompt
+        panel.message = message
+        return panel.runModal() == .OK ? panel.urls : []
+    }
+
+    /// Pins a folder and returns it as it is listed, or nil when it can't be pinned.
+    @discardableResult
+    func pin(_ url: URL) -> URL? {
+        let folder = URL(filePath: url.standardizedFileURL.path, directoryHint: .isDirectory)
+        if pinnedFolders.contains(folder) { return folder }
+        guard canPinMore, Self.isFolder(folder) else { return nil }
+        pinnedFolders.append(folder)
+        savePinned()
+        return folder
+    }
+
+    func unpin(_ folder: URL) {
+        pinnedFolders.removeAll { $0 == folder }
+        savePinned()
+    }
+
+    /// Moves a pin along the row, which also changes its number key.
+    func shiftPin(_ folder: URL, by offset: Int) {
+        guard let index = pinnedFolders.firstIndex(of: folder),
+              pinnedFolders.indices.contains(index + offset) else { return }
+        pinnedFolders.swapAt(index, index + offset)
+        savePinned()
+    }
+
+    private func savePinned() {
+        UserDefaults.standard.set(pinnedFolders.map(\.path), forKey: Self.pinnedKey)
+    }
+
+    /// Folders that can't be found stay pinned, since their disk may be connected again.
+    private static func loadPinned() -> [URL] {
+        (UserDefaults.standard.stringArray(forKey: pinnedKey) ?? [])
+            .prefix(maximumPins)
+            .map { URL(filePath: $0, directoryHint: .isDirectory) }
+    }
+
     // MARK: Duplicates
 
-    /// The sets still holding at least two copies: files moved to the Trash are left out,
-    /// and come back when they are put back.
+    /// The sets still holding at least two copies: files moved to the Trash or a folder are
+    /// left out, and come back when they are put back.
     var duplicateSets: [DuplicateGroup] {
-        let gone = Set(trashed.map(\.item.id))
+        let gone = Set(trashed.map(\.item.id) + moved.map(\.id))
         guard !gone.isEmpty else { return duplicateGroups }
         return duplicateGroups.compactMap { group in
             let left = group.items.filter { !gone.contains($0.id) }
@@ -554,7 +748,7 @@ final class SortSession {
     var canReturnToDuplicates: Bool { scanKind == .duplicates && phase != .duplicates }
 
     func returnToDuplicates() {
-        guard canReturnToDuplicates else { return }
+        guard canReturnToDuplicates, !isMovingFile else { return }
         liveItemID = nil
         swipeRequest = nil
         undoRequest = nil
@@ -582,12 +776,17 @@ final class SortSession {
     }
 
     private func putBack(_ item: SortItem, from trashURL: URL?) throws {
-        let fm = FileManager.default
         guard let trashURL else { throw RestoreError.noTrashLocation(item.name) }
-        guard fm.fileExists(atPath: trashURL.path) else { throw RestoreError.missing(item.name) }
+        try Self.putBack(item, from: trashURL, ifMissing: .missing(item.name))
+    }
+
+    /// Returns a file to where it was found, unless something else has taken its place.
+    nonisolated private static func putBack(_ item: SortItem, from url: URL, ifMissing missing: RestoreError) throws {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else { throw missing }
         guard !fm.fileExists(atPath: item.url.path) else { throw RestoreError.occupied(item.name) }
         try fm.createDirectory(at: item.url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try fm.moveItem(at: trashURL, to: item.url)
+        try fm.moveItem(at: url, to: item.url)
     }
 
     func openTrash() {

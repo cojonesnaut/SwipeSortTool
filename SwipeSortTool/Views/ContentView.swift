@@ -72,6 +72,7 @@ struct ContentView: View {
                 } label: {
                     Label("Start Over", systemImage: "chevron.backward")
                 }
+                .disabled(session.isMovingFile)
                 .help("Back to the start screen")
             }
         }
@@ -90,6 +91,7 @@ struct ContentView: View {
             } label: {
                 Label("Open Folder", systemImage: "folder.badge.plus")
             }
+            .disabled(session.isMovingFile)
             .help("Choose a folder to sort (⌘O)")
 
             Button {
@@ -97,6 +99,7 @@ struct ContentView: View {
             } label: {
                 Label("Find Duplicates", systemImage: "doc.on.doc")
             }
+            .disabled(session.isMovingFile)
             .help("Find files with identical contents (⇧⌘D)")
         }
 
@@ -197,6 +200,7 @@ extension Decision {
         case .keep: .green
         case .delete: .red
         case .skip: .orange
+        case .move: .blue
         }
     }
 }

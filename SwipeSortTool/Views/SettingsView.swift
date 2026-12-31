@@ -144,10 +144,11 @@ struct SettingsView: View {
                 LabeledContent("Right", value: "Keep")
                 LabeledContent("Left", value: "Move to Trash")
                 LabeledContent("Up", value: "Decide Later")
+                LabeledContent("Down", value: "Move to the last folder used")
             }
 
             Section {
-                note("The arrow keys and the buttons under the card do the same. Changes here apply right away.")
+                note("The arrow keys and the buttons under the card do the same, and the keys 1 to 9 move a file to a pinned folder. Changes here apply right away.")
             }
         }
         .settingsFormStyle()
@@ -157,7 +158,7 @@ struct SettingsView: View {
     @ViewBuilder
     private var gestureNotes: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Swipe over the card to keep, trash or set a file aside.")
+            Text("Swipe over the card to keep, trash, move or set a file aside.")
             if trackpadFingers == .three && SystemGestures.trackpadUsesThreeFingers {
                 conflict("macOS also uses three-finger swipes or three-finger drag on the trackpad. Change them to four fingers or turn them off so they don’t compete.",
                          button: "Open Trackpad Settings", url: SystemGestures.trackpadSettingsURL)

@@ -27,6 +27,10 @@ struct SummaryView: View {
                     HStack(spacing: 16) {
                         SummaryTile(title: "Kept", count: session.kept.count, detail: Formatting.bytes(session.keptBytes),
                                     symbol: Decision.keep.symbol, tint: Decision.keep.tint)
+                        if !session.moved.isEmpty {
+                            SummaryTile(title: "Moved to folders", count: session.moved.count, detail: Formatting.bytes(session.movedBytes),
+                                        symbol: Decision.move.symbol, tint: Decision.move.tint)
+                        }
                         SummaryTile(title: "Moved to Trash", count: session.trashed.count, detail: "\(Formatting.bytes(session.trashedBytes)) freed",
                                     symbol: Decision.delete.symbol, tint: Decision.delete.tint)
                         SummaryTile(title: "Left untouched", count: session.leftForLater.count, detail: Formatting.bytes(session.leftForLaterBytes),
@@ -92,7 +96,7 @@ struct SummaryView: View {
     }
 
     private var headline: String {
-        let sorted = session.kept.count + session.trashed.count
+        let sorted = session.kept.count + session.trashed.count + session.moved.count
         let files = sorted == 1 ? "1 file" : "\(sorted.formatted()) files"
         if session.trashedBytes > 0 {
             return "You sorted \(files) in \(session.sourceName) and cleared \(Formatting.bytes(session.trashedBytes))."

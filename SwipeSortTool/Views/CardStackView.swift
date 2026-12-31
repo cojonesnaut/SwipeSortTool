@@ -6,7 +6,9 @@ struct CardStackView: View {
     @State private var offset: CGSize = .zero
     @State private var isAnimating = false
     @State private var stackSize: CGSize = .zero
-    @State private var queued: [Decision] = []
+    @State private var queued: [Swipe] = []
+    /// The folder a card is flying to.
+    @State private var flightFolder: URL?
     /// The stack's frame in its window, to tell whether a trackpad swipe happens over the card.
     @State private var stackFrame: CGRect = .zero
     @State private var scroll = ScrollSwipeTracker()
@@ -14,6 +16,11 @@ struct CardStackView: View {
     @AppStorage(SettingsKey.mouseSwipeFingers) private var mouseFingers: MouseSwipeFingers = .one
 
     private let threshold: CGFloat = 120
+
+    private struct Swipe {
+        let decision: Decision
+        let folder: URL?
+    }
 
     var body: some View {
         ZStack {
@@ -28,7 +35,7 @@ struct CardStackView: View {
 
             if let current = session.current {
                 CardView(item: current, isFront: true, isLive: session.liveItemID == current.id)
-                    .overlay { SwipeIndicator(decision: pendingDecision, progress: dragProgress) }
+                    .overlay { SwipeIndicator(decision: pendingDecision, folder: flightFolder ?? session.moveTarget, progress: dragProgress) }
                     .offset(offset)
                     .rotationEffect(.degrees(Double(offset.width) / 26), anchor: .bottom)
                     .gesture(dragGesture)
@@ -50,7 +57,7 @@ struct CardStackView: View {
             stopTouchTracking()
         }
         .onChange(of: session.swipeRequest) { _, request in
-            if let request { fly(request.decision) }
+            if let request { fly(request.decision, to: request.folder) }
         }
         .onChange(of: session.undoRequest) { _, token in
             if token != nil { animateUndo() }
@@ -91,6 +98,9 @@ struct CardStackView: View {
     private func decision(moved: CGSize, predicted: CGSize) -> Decision? {
         if (moved.height < -threshold || predicted.height < -threshold * 2.4), abs(moved.height) > abs(moved.width) {
             return .skip
+        }
+        if (moved.height > threshold || predicted.height > threshold * 2.4), abs(moved.height) > abs(moved.width) {
+            return .move
         }
         if moved.width > threshold || predicted.width > threshold * 2.6 { return .keep }
         if moved.width < -threshold || predicted.width < -threshold * 2.6 { return .delete }
@@ -392,13 +402,14 @@ struct CardStackView: View {
 
     private var pendingDecision: Decision? {
         if offset.height < -20, -offset.height > abs(offset.width) { return .skip }
+        if offset.height > 20, offset.height > abs(offset.width) { return .move }
         if offset.width > 20 { return .keep }
         if offset.width < -20 { return .delete }
         return nil
     }
 
     private var dragProgress: CGFloat {
-        let distance = max(abs(offset.width), -offset.height)
+        let distance = max(abs(offset.width), abs(offset.height))
         return min(max(distance / threshold, 0), 1)
     }
 
@@ -411,62 +422,93 @@ struct CardStackView: View {
         case .keep: return CGSize(width: width, height: offset.height + 60)
         case .delete: return CGSize(width: -width, height: offset.height + 60)
         case .skip: return CGSize(width: offset.width, height: -height)
+        case .move: return CGSize(width: offset.width, height: height)
         }
     }
 
-    private func fly(_ decision: Decision) {
+    /// Sends the card away and records the decision. A move with no `folder` goes where a
+    /// swipe down goes.
+    private func fly(_ decision: Decision, to folder: URL? = nil) {
         guard session.current != nil else { return }
         // Decisions made while a card is still flying are queued, so fast key presses aren't lost.
         guard !isAnimating else {
-            queued.append(decision)
+            queued.append(Swipe(decision: decision, folder: folder))
             return
+        }
+        if decision == .move {
+            guard let target = folder ?? session.moveTarget else {
+                returnCard()
+                // The panel waits for an answer, so the event being handled ends first. It opens
+                // from the run loop, as the main queue would stand still until it closes.
+                RunLoop.main.perform {
+                    MainActor.assumeIsolated { session.choosePinnedFolderForCurrent() }
+                }
+                return
+            }
+            guard session.checkMove(to: target) else {
+                returnCard()
+                return
+            }
+            flightFolder = target
         }
         isAnimating = true
         withAnimation(.easeIn(duration: queued.isEmpty ? 0.24 : 0.14)) {
             offset = flyTarget(for: decision)
         } completion: {
-            let succeeded = session.decide(decision)
-            if succeeded {
-                var transaction = Transaction()
-                transaction.disablesAnimations = true
-                withTransaction(transaction) { offset = .zero }
+            if let flightFolder {
+                Task { land(succeeded: await session.moveCurrent(to: flightFolder)) }
             } else {
-                queued.removeAll()
-                withAnimation(.spring(duration: 0.45, bounce: 0.3)) { offset = .zero }
-            }
-            isAnimating = false
-            if !queued.isEmpty {
-                let next = queued.removeFirst()
-                if session.current != nil { fly(next) } else { queued.removeAll() }
+                land(succeeded: session.decide(decision))
             }
         }
+    }
+
+    /// Shows the next card, or brings this one back when the decision couldn't be carried out.
+    private func land(succeeded: Bool) {
+        if succeeded {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { offset = .zero }
+        } else {
+            returnCard()
+        }
+        flightFolder = nil
+        isAnimating = false
+        if !queued.isEmpty {
+            let next = queued.removeFirst()
+            if session.current != nil { fly(next.decision, to: next.folder) } else { queued.removeAll() }
+        }
+    }
+
+    /// Puts the card back in place and drops any decisions waiting behind it.
+    private func returnCard() {
+        queued.removeAll()
+        withAnimation(.spring(duration: 0.45, bounce: 0.3)) { offset = .zero }
     }
 
     /// Brings the previous card back in from the side it left.
     private func animateUndo() {
         guard !isAnimating else { return }
         guard let decision = session.lastUndoableDecision else {
-            session.undo()
+            Task { await session.undo() }
             return
         }
         isAnimating = true
         let start = flyTarget(for: decision)
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        let undone = withTransaction(transaction) { () -> Bool in
-            guard session.undo() else { return false }
-            offset = start
-            return true
-        }
-        guard undone else {
-            isAnimating = false
-            return
-        }
-        DispatchQueue.main.async {
-            withAnimation(.spring(duration: 0.45, bounce: 0.22)) {
-                offset = .zero
-            } completion: {
+        Task {
+            guard await session.undo() else {
                 isAnimating = false
+                return
+            }
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { offset = start }
+            DispatchQueue.main.async {
+                withAnimation(.spring(duration: 0.45, bounce: 0.22)) {
+                    offset = .zero
+                } completion: {
+                    isAnimating = false
+                }
             }
         }
     }
@@ -475,6 +517,8 @@ struct CardStackView: View {
 /// The colored stamp that appears while dragging a card.
 private struct SwipeIndicator: View {
     let decision: Decision?
+    /// Where a move goes, or nil when no folder is pinned yet.
+    let folder: URL?
     let progress: CGFloat
 
     var body: some View {
@@ -483,8 +527,10 @@ private struct SwipeIndicator: View {
                 RoundedRectangle(cornerRadius: CardView.cornerRadius, style: .continuous)
                     .fill(decision.tint.opacity(0.3 * progress))
 
-                Label(decision.stamp, systemImage: decision.symbol)
+                Label(stamp(for: decision), systemImage: decision.symbol)
                     .font(.system(size: 30, weight: .heavy, design: .rounded))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
                     .foregroundStyle(.white)
                     .padding(.horizontal, 26)
                     .padding(.vertical, 14)
@@ -499,11 +545,16 @@ private struct SwipeIndicator: View {
         .allowsHitTesting(false)
     }
 
+    private func stamp(for decision: Decision) -> String {
+        guard decision == .move else { return decision.stamp }
+        return folder.map { "\(decision.stamp) TO \($0.lastPathComponent)" } ?? "PIN A FOLDER"
+    }
+
     private func alignment(for decision: Decision) -> Alignment {
         switch decision {
         case .keep: .topLeading
         case .delete: .topTrailing
-        case .skip: .center
+        case .skip, .move: .center
         }
     }
 
@@ -511,7 +562,7 @@ private struct SwipeIndicator: View {
         switch decision {
         case .keep: -12
         case .delete: 12
-        case .skip: 0
+        case .skip, .move: 0
         }
     }
 }
