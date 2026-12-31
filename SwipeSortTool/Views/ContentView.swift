@@ -169,15 +169,15 @@ struct BackdropView: View {
                 artwork = nil
                 return
             }
-            if let blurred = PreviewCache.shared.cachedBackdrop(item.url) {
+            if let blurred = PreviewCache.shared.cachedBackdrop(item) {
                 artwork = blurred
                 return
             }
-            guard let thumbnail = await PreviewCache.shared.image(for: item.url, kind: item.kind, size: .thumbnail) else {
+            guard let thumbnail = await PreviewCache.shared.image(for: item, size: .thumbnail) else {
                 artwork = nil
                 return
             }
-            artwork = await PreviewCache.shared.backdrop(for: item.url, from: thumbnail)
+            artwork = await PreviewCache.shared.backdrop(for: item, from: thumbnail)
         }
     }
 

@@ -40,6 +40,7 @@ final class SortSession {
     enum HistoryEntry {
         case decision(SortItem, Decision, trashURL: URL?)
         case moved(MovedFile)
+        case renamed(from: SortItem, to: SortItem)
         case beganReview(queue: [SortItem], skipped: [SortItem])
     }
 
@@ -54,6 +55,7 @@ final class SortSession {
     enum RestoreError: LocalizedError {
         case missing(String)
         case missingFromFolder(String, folder: String)
+        case missingRenamed(String)
         case occupied(String)
         case noTrashLocation(String)
 
@@ -61,6 +63,7 @@ final class SortSession {
             switch self {
             case .missing(let name): "“\(name)” is no longer in the Trash. It may have been emptied."
             case let .missingFromFolder(name, folder): "“\(name)” is no longer in “\(folder)”, so it can’t be put back."
+            case .missingRenamed(let name): "“\(name)” can’t be found, so it can’t get its old name back."
             case .occupied(let name): "A file named “\(name)” already exists in its original folder."
             case .noTrashLocation(let name): "The Trash location of “\(name)” is unknown, so it can’t be put back automatically. Use Put Back in Finder’s Trash."
             }
@@ -92,6 +95,15 @@ final class SortSession {
     private(set) var fileMove: Task<Void, Error>?
     /// What that move is doing, to show when it takes long.
     private(set) var fileMoveStatus = ""
+
+    /// Set to rename the current file as soon as no card is moving.
+    private(set) var wantsRename = false
+    /// Whether the current file's name is being typed.
+    private(set) var isRenaming = false
+    /// The name being typed, in place of the item's `editableName`.
+    var renameDraft = "" { didSet { renameError = nil } }
+    /// Why macOS refused the name typed last.
+    private var renameError: String?
 
     private(set) var scanKind: ScanKind = .sort
     private(set) var duplicateProgress: DuplicateProgress?
@@ -132,7 +144,7 @@ final class SortSession {
     var leftForLater: [SortItem] { skipped + Array(queue.dropFirst(position)) }
     var leftForLaterBytes: Int64 { leftForLater.reduce(0) { $0 + $1.size } }
     var isMovingFile: Bool { fileMove != nil }
-    var canUndo: Bool { (phase == .sorting || phase == .summary) && !history.isEmpty && !isMovingFile }
+    var canUndo: Bool { (phase == .sorting || phase == .summary) && !history.isEmpty && !isMovingFile && !isRenaming }
     var canReviewSkipped: Bool { phase == .sorting && current == nil && !skipped.isEmpty }
     var isCurrentLive: Bool { current.map { $0.id == liveItemID } ?? false }
 
@@ -140,7 +152,7 @@ final class SortSession {
         switch history.last {
         case let .decision(_, decision, _): decision
         case .moved: .move
-        case .beganReview, nil: nil
+        case .renamed, .beganReview, nil: nil
         }
     }
 
@@ -298,6 +310,7 @@ final class SortSession {
     }
 
     private func resetSortState() {
+        endRename()
         queue = []
         position = 0
         kept = []
@@ -367,6 +380,7 @@ final class SortSession {
     }
 
     private func advance(recording entry: HistoryEntry) {
+        isRenaming = false
         history.append(entry)
         position += 1
         liveItemID = nil
@@ -378,7 +392,7 @@ final class SortSession {
     /// Undo with an animation when a card is on screen, otherwise right away.
     func requestUndo() {
         guard canUndo else { return }
-        if phase == .sorting, current != nil, lastUndoableDecision != nil {
+        if phase == .sorting, current != nil {
             undoRequest = UUID()
         } else {
             Task { await undo() }
@@ -423,6 +437,15 @@ final class SortSession {
             moved.removeAll { $0.id == file.id }
             position = max(position - 1, 0)
 
+        case let .renamed(old, new):
+            do {
+                try Self.putBack(old, from: new.url, ifMissing: .missingRenamed(new.name))
+            } catch {
+                errorMessage = error.localizedDescription
+                return false
+            }
+            replaceItem(with: old)
+
         case let .beganReview(previousQueue, previousSkipped):
             queue = previousQueue
             skipped = previousSkipped
@@ -449,6 +472,7 @@ final class SortSession {
 
     func finish() {
         guard phase == .sorting, !isMovingFile else { return }
+        endRename()
         liveItemID = nil
         phase = .summary
     }
@@ -476,7 +500,7 @@ final class SortSession {
         } else if item.url.deletingLastPathComponent().resolvingSymlinksInPath().path == folder.resolvingSymlinksInPath().path {
             errorMessage = "“\(item.name)” is already in “\(name)”."
         } else if FileManager.default.fileExists(atPath: folder.appending(path: item.name).path) {
-            errorMessage = "“\(name)” already has a file named “\(item.name)”, so this one was left where it is."
+            errorMessage = "“\(name)” already has a file named “\(item.name)”, so this one was left where it is. Rename it to move it there."
         } else {
             return true
         }
@@ -510,6 +534,119 @@ final class SortSession {
         fileMove = task
         defer { fileMove = nil }
         try await task.value
+    }
+
+    // MARK: Renaming
+
+    var canRename: Bool { phase == .sorting && current != nil && !isMovingFile }
+
+    /// Asks to type a new name on the current card. The card stack begins it once no card is moving.
+    func requestRename() {
+        guard takesRequests, canRename, !isRenaming else { return }
+        wantsRename = true
+    }
+
+    func beginRename() {
+        wantsRename = false
+        guard takesRequests, canRename, !isRenaming, let item = current else { return }
+        renameDraft = item.editableName
+        isRenaming = true
+    }
+
+    func cancelRename() {
+        wantsRename = false
+        isRenaming = false
+    }
+
+    /// Gives the current file the name typed, if one is being typed. Returns false when it can't
+    /// have that name, and then the name stays open for changes.
+    @discardableResult
+    func finishRename() -> Bool {
+        guard isRenaming, let item = current else { return true }
+        let name = draftName(for: item)
+        // As in Finder, clearing the name leaves the file as it was.
+        guard name != item.name, name != item.fixedSuffix else {
+            isRenaming = false
+            return true
+        }
+        guard renameProblem == nil else { return false }
+        let destination = item.url.deletingLastPathComponent().appending(path: name, directoryHint: .notDirectory)
+        do {
+            try FileManager.default.moveItem(at: item.url, to: destination)
+        } catch {
+            renameError = FileManager.default.fileExists(atPath: item.url.path)
+                ? "The file couldn’t be renamed. \(error.localizedDescription)"
+                : "“\(item.name)” can’t be found. It may have been moved or deleted."
+            return false
+        }
+        let renamed = item.renamed(to: destination)
+        history.append(.renamed(from: item, to: renamed))
+        replaceItem(with: renamed)
+        isRenaming = false
+        return true
+    }
+
+    /// Why the current file can't have the name typed so far.
+    var renameProblem: String? {
+        guard isRenaming, let item = current else { return nil }
+        if let renameError { return renameError }
+        let name = draftName(for: item)
+        if name == item.name { return nil }
+        // Finder shows a colon in a name as a slash, and takes neither.
+        if name.contains("/") || (name.contains(":") && !item.name.contains(":")) {
+            return "A name can’t contain “/” or “:”."
+        }
+        if name.hasPrefix("."), name != item.fixedSuffix, !item.name.hasPrefix(".") {
+            return "A name that starts with a period would hide the file."
+        }
+        if name.utf8.count > 255 { return "This name is too long." }
+        if Self.isTaken(item.url.deletingLastPathComponent().appending(path: name), byOtherThan: item.url) {
+            return "There’s already a file named “\(name)” in this folder."
+        }
+        return nil
+    }
+
+    /// The whole name typed so far. The fixed suffix isn't doubled when it was typed as well.
+    private func draftName(for item: SortItem) -> String {
+        guard renameDraft != item.editableName else { return item.name }
+        let typed = renameDraft.components(separatedBy: .newlines).joined(separator: " ")
+            .trimmingCharacters(in: .whitespaces)
+        let suffix = item.fixedSuffix
+        guard !suffix.isEmpty, typed.lowercased().hasSuffix(suffix.lowercased()) else { return typed + suffix }
+        return typed.dropLast(suffix.count) + suffix
+    }
+
+    /// Saves the name typed before leaving the card, or drops it when the file can't have it.
+    private func endRename() {
+        finishRename()
+        cancelRename()
+    }
+
+    /// Updates a file whose name changed wherever the session will show it next.
+    private func replaceItem(with item: SortItem) {
+        for index in queue.indices where queue[index].id == item.id {
+            if queue[index].url.pathExtension != item.url.pathExtension { PreviewCache.shared.forget(item) }
+            queue[index] = item
+        }
+        duplicateGroups = duplicateGroups.map { group in
+            guard group.items.contains(where: { $0.id == item.id }) else { return group }
+            var copy = item
+            copy.duplicateOf = nil
+            return DuplicateGroup(id: group.id, digest: group.digest, size: group.size,
+                                  items: group.items.map { $0.id == item.id ? copy : $0 })
+        }
+    }
+
+    /// Whether a file other than the one at `url` is at `destination`. On most disks a name that
+    /// differs only in upper and lower case leads to the same file, which may take it.
+    nonisolated private static func isTaken(_ destination: URL, byOtherThan url: URL) -> Bool {
+        guard FileManager.default.fileExists(atPath: destination.path) else { return false }
+        guard destination.path.compare(url.path, options: .caseInsensitive) == .orderedSame else { return true }
+        let ids = [destination, url].map {
+            try? URL(filePath: $0.path).resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier
+        }
+        guard let first = ids[0], let second = ids[1] else { return true }
+        return !first.isEqual(second)
     }
 
     // MARK: Pinned folders
@@ -749,6 +886,7 @@ final class SortSession {
 
     func returnToDuplicates() {
         guard canReturnToDuplicates, !isMovingFile else { return }
+        endRename()
         liveItemID = nil
         swipeRequest = nil
         undoRequest = nil
@@ -784,7 +922,7 @@ final class SortSession {
     nonisolated private static func putBack(_ item: SortItem, from url: URL, ifMissing missing: RestoreError) throws {
         let fm = FileManager.default
         guard fm.fileExists(atPath: url.path) else { throw missing }
-        guard !fm.fileExists(atPath: item.url.path) else { throw RestoreError.occupied(item.name) }
+        guard !isTaken(item.url, byOtherThan: url) else { throw RestoreError.occupied(item.name) }
         try fm.createDirectory(at: item.url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try fm.moveItem(at: url, to: item.url)
     }

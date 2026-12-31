@@ -38,7 +38,8 @@ struct CardStackView: View {
                     .overlay { SwipeIndicator(decision: pendingDecision, folder: flightFolder ?? session.moveTarget, progress: dragProgress) }
                     .offset(offset)
                     .rotationEffect(.degrees(Double(offset.width) / 26), anchor: .bottom)
-                    .gesture(dragGesture)
+                    // A drag in the name selects text there.
+                    .gesture(dragGesture, isEnabled: !session.isRenaming)
                     .id(current.id)
             }
         }
@@ -62,6 +63,9 @@ struct CardStackView: View {
         .onChange(of: session.undoRequest) { _, token in
             if token != nil { animateUndo() }
         }
+        .onChange(of: session.wantsRename) { _, wanted in
+            if wanted, !isAnimating { session.beginRename() }
+        }
         .onChange(of: trackpadFingers) { updateTouchDelivery() }
         .onChange(of: mouseFingers) { updateTouchDelivery() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -72,7 +76,7 @@ struct CardStackView: View {
         }
         .task(id: session.current?.id) {
             for item in session.upcoming(3) where item.kind.usesRenderedPreview {
-                _ = await PreviewCache.shared.image(for: item.url, kind: item.kind, size: .card)
+                _ = await PreviewCache.shared.image(for: item, size: .card)
             }
         }
     }
@@ -215,7 +219,7 @@ struct CardStackView: View {
 
     /// Whether `point`, in `window`'s coordinates, is over the card while it can be swiped.
     private func isOverCard(_ point: NSPoint, in window: NSWindow) -> Bool {
-        guard session.phase == .sorting, session.current != nil, !session.isCurrentLive,
+        guard session.phase == .sorting, session.current != nil, !session.isCurrentLive, !session.isRenaming,
               window.attachedSheet == nil, let content = window.contentView else { return false }
         let local = content.convert(point, from: nil)
         let topLeft = CGPoint(x: local.x, y: content.isFlipped ? local.y : content.bounds.height - local.y)
@@ -435,6 +439,12 @@ struct CardStackView: View {
             queued.append(Swipe(decision: decision, folder: folder))
             return
         }
+        // The buttons work while a name is being typed, and take the file with its new name.
+        guard session.finishRename() else {
+            NSSound.beep()
+            returnCard()
+            return
+        }
         if decision == .move {
             guard let target = folder ?? session.moveTarget else {
                 returnCard()
@@ -473,16 +483,25 @@ struct CardStackView: View {
             returnCard()
         }
         flightFolder = nil
+        settle()
+    }
+
+    /// Ends an animation, then carries out what was asked for while it ran.
+    private func settle() {
         isAnimating = false
+        if session.current == nil { queued.removeAll() }
         if !queued.isEmpty {
             let next = queued.removeFirst()
-            if session.current != nil { fly(next.decision, to: next.folder) } else { queued.removeAll() }
+            fly(next.decision, to: next.folder)
+        } else if session.wantsRename {
+            session.beginRename()
         }
     }
 
-    /// Puts the card back in place and drops any decisions waiting behind it.
+    /// Puts the card back in place and drops anything waiting behind it.
     private func returnCard() {
         queued.removeAll()
+        if !session.isRenaming { session.cancelRename() }
         withAnimation(.spring(duration: 0.45, bounce: 0.3)) { offset = .zero }
     }
 
@@ -497,6 +516,7 @@ struct CardStackView: View {
         let start = flyTarget(for: decision)
         Task {
             guard await session.undo() else {
+                returnCard()
                 isAnimating = false
                 return
             }
@@ -507,7 +527,7 @@ struct CardStackView: View {
                 withAnimation(.spring(duration: 0.45, bounce: 0.22)) {
                     offset = .zero
                 } completion: {
-                    isAnimating = false
+                    settle()
                 }
             }
         }

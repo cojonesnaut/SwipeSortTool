@@ -148,7 +148,7 @@ struct SettingsView: View {
             }
 
             Section {
-                note("The arrow keys and the buttons under the card do the same, and the keys 1 to 9 move a file to a pinned folder. Changes here apply right away.")
+                note("The arrow keys and the buttons under the card do the same, and the keys 1 to 9 move a file to a pinned folder. Press Return to rename the file on the card. Changes here apply right away.")
             }
         }
         .settingsFormStyle()

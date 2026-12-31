@@ -5,6 +5,7 @@ import QuickLookThumbnailing
 
 /// Loads and caches preview images. Photos are decoded with ImageIO at a bounded size;
 /// everything else goes through Quick Look thumbnails, falling back to the file icon.
+/// Images are kept by item rather than by path, so they follow a file that is renamed.
 @MainActor
 final class PreviewCache {
     static let shared = PreviewCache()
@@ -35,12 +36,22 @@ final class PreviewCache {
         return min(max(needed, 800), 3200)
     }
 
-    func cached(_ url: URL, size: Size) -> NSImage? {
-        images.object(forKey: Self.key(url, size) as NSString)
+    func cached(_ item: SortItem, size: Size) -> NSImage? {
+        images.object(forKey: Self.key(item, size) as NSString)
     }
 
-    func image(for url: URL, kind: FileKind, size: Size) async -> NSImage? {
-        let key = Self.key(url, size)
+    /// Drops the images of a file that has become another type.
+    func forget(_ item: SortItem) {
+        images.removeObject(forKey: Self.key(item, .card) as NSString)
+        images.removeObject(forKey: Self.key(item, .thumbnail) as NSString)
+        backdrops.removeObject(forKey: item.id.uuidString as NSString)
+    }
+
+    /// The preview of `item`, read from `location` when the file isn't where it was found.
+    func image(for item: SortItem, at location: URL? = nil, size: Size) async -> NSImage? {
+        let url = location ?? item.url
+        let kind = item.kind
+        let key = Self.key(item, size)
         if let hit = images.object(forKey: key as NSString) { return hit }
         if let running = inflight[key] { return await running.value }
 
@@ -63,7 +74,7 @@ final class PreviewCache {
             // Photo cards draw a blurred copy around the photo; make it now, so a prefetched
             // card is complete when it comes up.
             if size == .card, decodeDirectly {
-                Task { _ = await backdrop(for: url, from: result) }
+                Task { _ = await backdrop(for: item, from: result) }
             }
         }
         return result
@@ -71,12 +82,12 @@ final class PreviewCache {
 
     /// A small, already blurred copy of a card image to fill the space around a photo.
     /// Blurring once here is far cheaper than a live blur redrawn on every animation frame.
-    func cachedBackdrop(_ url: URL) -> NSImage? {
-        backdrops.object(forKey: url.path as NSString)
+    func cachedBackdrop(_ item: SortItem) -> NSImage? {
+        backdrops.object(forKey: item.id.uuidString as NSString)
     }
 
-    func backdrop(for url: URL, from image: NSImage) async -> NSImage? {
-        let key = url.path
+    func backdrop(for item: SortItem, from image: NSImage) async -> NSImage? {
+        let key = item.id.uuidString
         if let hit = backdrops.object(forKey: key as NSString) { return hit }
         if let running = backdropsInflight[key] { return await running.value }
         guard let source = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
@@ -90,8 +101,8 @@ final class PreviewCache {
         return result
     }
 
-    private static func key(_ url: URL, _ size: Size) -> String {
-        "\(size == .card ? "c" : "t")|\(url.path)"
+    private static func key(_ item: SortItem, _ size: Size) -> String {
+        "\(size == .card ? "c" : "t")|\(item.id)"
     }
 
     private static func cost(of image: NSImage) -> Int {

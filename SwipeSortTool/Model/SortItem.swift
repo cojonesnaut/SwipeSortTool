@@ -103,14 +103,14 @@ enum FileKind: String, Sendable, Hashable {
 /// One file waiting to be sorted.
 struct SortItem: Identifiable, Hashable, Sendable {
     let id: UUID
-    let url: URL
+    private(set) var url: URL
     /// Folder path shown on the card, relative to the folder being sorted.
     let folder: String
     let size: Int64
     let created: Date?
     let modified: Date?
-    let kind: FileKind
-    let typeName: String
+    private(set) var kind: FileKind
+    private(set) var typeName: String
     /// When sorting the copies found by a duplicate scan: the copy being kept.
     var duplicateOf: SortItem.Original? = nil
 
@@ -124,6 +124,28 @@ struct SortItem: Identifiable, Hashable, Sendable {
 
     /// The earliest known date for the file, which is usually when it was made.
     var displayDate: Date? { [created, modified].compactMap { $0 }.min() }
+
+    /// The end of the name that renaming leaves alone, such as ".pdf", so a file can't lose its
+    /// type by accident. Empty when macOS doesn't know the extension, as in "Report 1.2".
+    var fixedSuffix: String {
+        let ext = url.pathExtension
+        guard !ext.isEmpty, let type = UTType(tag: ext, tagClass: .filenameExtension, conformingTo: nil),
+              !type.isDynamic else { return "" }
+        return ".\(ext)"
+    }
+
+    /// The part of the name that renaming changes.
+    var editableName: String { String(name.dropLast(fixedSuffix.count)) }
+
+    /// The same file under a new name. A new extension may make it another type of file.
+    func renamed(to newURL: URL) -> SortItem {
+        var item = self
+        item.url = newURL
+        if newURL.pathExtension.lowercased() != url.pathExtension.lowercased() {
+            (item.kind, item.typeName) = FolderScanner.type(of: newURL)
+        }
+        return item
+    }
 }
 
 // MARK: - Preferences

@@ -46,6 +46,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct SortCommands: Commands {
     let session: SortSession
 
+    /// Runs what a key without ⌘ does, unless that key was meant for a name. The name takes such
+    /// keys once it is open, but one pressed just before that must not decide about the file.
+    private func act(_ action: () -> Void) {
+        let isKey = NSApp.currentEvent?.type == .keyDown
+        if session.wantsRename || session.isRenaming && isKey { return }
+        action()
+    }
+
     var body: some Commands {
         CommandGroup(after: .appInfo) {
             CheckForUpdatesButton()
@@ -69,22 +77,28 @@ struct SortCommands: Commands {
         }
 
         CommandGroup(replacing: .undoRedo) {
-            Button("Undo Last Decision") { session.requestUndo() }
-                .keyboardShortcut("z")
+            Button(session.isRenaming ? "Undo Typing" : "Undo Last Decision") {
+                if session.isRenaming {
+                    NSApp.sendAction(Selector(("undo:")), to: nil, from: nil)
+                } else {
+                    session.requestUndo()
+                }
+            }
+            .keyboardShortcut("z")
         }
 
         CommandMenu("Sort") {
-            Button("Keep") { session.requestSwipe(.keep) }
+            Button("Keep") { act { session.requestSwipe(.keep) } }
                 .keyboardShortcut(.rightArrow, modifiers: [])
-            Button("Move to Trash") { session.requestSwipe(.delete) }
+            Button("Move to Trash") { act { session.requestSwipe(.delete) } }
                 .keyboardShortcut(.leftArrow, modifiers: [])
-            Button("Decide Later") { session.requestSwipe(.skip) }
+            Button("Decide Later") { act { session.requestSwipe(.skip) } }
                 .keyboardShortcut(.upArrow, modifiers: [])
-            Button("Move to Last Folder Used") { session.requestSwipe(.move) }
+            Button("Move to Last Folder Used") { act { session.requestSwipe(.move) } }
                 .keyboardShortcut(.downArrow, modifiers: [])
             Menu("Move to Folder") {
                 ForEach(Array(session.pinnedFolders.enumerated()), id: \.element) { index, folder in
-                    Button(folder.lastPathComponent) { session.requestMove(to: folder) }
+                    Button(folder.lastPathComponent) { act { session.requestMove(to: folder) } }
                         .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: [])
                 }
                 Divider()
@@ -92,7 +106,9 @@ struct SortCommands: Commands {
                     .disabled(!session.canPinMore)
             }
             Divider()
-            Button("Toggle Live Preview") { session.toggleLivePreview() }
+            Button("Rename") { session.requestRename() }
+                .keyboardShortcut(.return, modifiers: [])
+            Button("Toggle Live Preview") { act { session.toggleLivePreview() } }
                 .keyboardShortcut(.space, modifiers: [])
             Button("Open in Default App") { session.openCurrent() }
                 .keyboardShortcut(.downArrow, modifiers: .command)

@@ -92,7 +92,7 @@ private struct TrashRow: View {
         }
         .task(id: file.id) {
             if let url = file.trashURL {
-                thumbnail = await PreviewCache.shared.image(for: url, kind: file.item.kind, size: .thumbnail)
+                thumbnail = await PreviewCache.shared.image(for: file.item, at: url, size: .thumbnail)
             }
         }
     }

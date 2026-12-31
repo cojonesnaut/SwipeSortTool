@@ -91,8 +91,7 @@ enum FolderScanner {
     }
 
     private static func makeItem(_ url: URL, values: URLResourceValues, base: URL) -> SortItem {
-        let ext = url.pathExtension.lowercased()
-        let type = values.contentType ?? UTType(filenameExtension: ext)
+        let (kind, typeName) = type(of: url, values: values)
         return SortItem(
             id: UUID(),
             url: url,
@@ -100,9 +99,18 @@ enum FolderScanner {
             size: Int64(values.fileSize ?? 0),
             created: values.creationDate,
             modified: values.contentModificationDate,
-            kind: FileKind(type: type, pathExtension: ext),
-            typeName: values.localizedTypeDescription ?? type?.localizedDescription ?? ext.uppercased()
+            kind: kind,
+            typeName: typeName
         )
+    }
+
+    /// How a file is previewed, and what its type is called.
+    static func type(of url: URL, values: URLResourceValues? = nil) -> (FileKind, String) {
+        let values = values ?? (try? url.resourceValues(forKeys: [.contentTypeKey, .localizedTypeDescriptionKey]))
+        let ext = url.pathExtension.lowercased()
+        let type = values?.contentType ?? UTType(filenameExtension: ext)
+        return (FileKind(type: type, pathExtension: ext),
+                values?.localizedTypeDescription ?? type?.localizedDescription ?? ext.uppercased())
     }
 
     private static func relativeFolder(of url: URL, base: URL) -> String {

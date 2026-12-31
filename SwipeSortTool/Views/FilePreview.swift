@@ -41,8 +41,8 @@ private struct ImagePreview: View {
 
     init(item: SortItem) {
         self.item = item
-        _image = State(initialValue: PreviewCache.shared.cached(item.url, size: .card))
-        _backdrop = State(initialValue: PreviewCache.shared.cachedBackdrop(item.url))
+        _image = State(initialValue: PreviewCache.shared.cached(item, size: .card))
+        _backdrop = State(initialValue: PreviewCache.shared.cachedBackdrop(item))
     }
 
     var body: some View {
@@ -62,10 +62,10 @@ private struct ImagePreview: View {
         }
         .task(id: item.id) {
             if image == nil {
-                image = await PreviewCache.shared.image(for: item.url, kind: item.kind, size: .card)
+                image = await PreviewCache.shared.image(for: item, size: .card)
             }
             if backdrop == nil, let image {
-                backdrop = await PreviewCache.shared.backdrop(for: item.url, from: image)
+                backdrop = await PreviewCache.shared.backdrop(for: item, from: image)
             }
         }
     }
@@ -316,7 +316,7 @@ private struct ThumbnailPreview: View {
     init(item: SortItem, isFront: Bool) {
         self.item = item
         self.isFront = isFront
-        _image = State(initialValue: PreviewCache.shared.cached(item.url, size: .card))
+        _image = State(initialValue: PreviewCache.shared.cached(item, size: .card))
     }
 
     var body: some View {
@@ -348,7 +348,7 @@ private struct ThumbnailPreview: View {
         }
         .task(id: item.id) {
             if image == nil {
-                image = await PreviewCache.shared.image(for: item.url, kind: item.kind, size: .card)
+                image = await PreviewCache.shared.image(for: item, size: .card)
             }
             if item.kind == .pdf {
                 let url = item.url
@@ -524,8 +524,11 @@ private struct PDFKitView: NSViewRepresentable {
     }
 
     func updateNSView(_ view: PDFView, context: Context) {
-        if view.document?.documentURL != url {
+        // The file was renamed: open it again at the same page.
+        if let document = view.document, document.documentURL != url {
+            let page = view.currentPage.map(document.index(for:)) ?? 0
             view.document = PDFDocument(url: url)
+            if let same = view.document?.page(at: page) { view.go(to: same) }
         }
     }
 }
