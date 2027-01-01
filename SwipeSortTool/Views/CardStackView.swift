@@ -47,10 +47,12 @@ struct CardStackView: View {
         .background(WindowReader { scroll.window = $0 })
         .onAppear {
             installScrollMonitor()
+            installKeyMonitor()
             startTouchTracking()
         }
         .onDisappear {
             removeScrollMonitor()
+            removeKeyMonitor()
             stopTouchTracking()
         }
         .onChange(of: session.swipeRequest) { _, request in
@@ -108,6 +110,48 @@ struct CardStackView: View {
         if moved.width > threshold || predicted.width > threshold * 2.6 { return .keep }
         if moved.width < -threshold || predicted.width < -threshold * 2.6 { return .delete }
         return nil
+    }
+
+    // MARK: Keys
+
+    /// Takes the arrow and number keys before the menu, which has them too. When menu keys come
+    /// quickly, macOS makes the app sleep a moment at each of them, and the cards stand still.
+    private func installKeyMonitor() {
+        guard scroll.keyMonitor == nil else { return }
+        scroll.keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            let taken = MainActor.assumeIsolated { takesKey(event) }
+            return taken ? nil : event
+        }
+    }
+
+    private func removeKeyMonitor() {
+        if let monitor = scroll.keyMonitor { NSEvent.removeMonitor(monitor) }
+        scroll.keyMonitor = nil
+    }
+
+    /// Whether the event decided about the card. Anything else is left to the menu and to whatever
+    /// is being typed.
+    private func takesKey(_ event: NSEvent) -> Bool {
+        guard let window = scroll.window, event.window === window, window.attachedSheet == nil,
+              event.modifierFlags.isDisjoint(with: [.command, .option, .control, .shift]),
+              session.takesRequests, !session.isRenaming, !session.wantsRename, !session.wantsSimilar,
+              let swipe = swipe(for: event) else { return false }
+        // A key held down goes on from card to card, and stops when it is let go.
+        if event.isARepeat, isAnimating { return true }
+        fly(swipe.decision, to: swipe.folder)
+        return true
+    }
+
+    private func swipe(for event: NSEvent) -> Swipe? {
+        switch event.specialKey {
+        case .leftArrow: return Swipe(decision: .delete, folder: nil)
+        case .rightArrow: return Swipe(decision: .keep, folder: nil)
+        case .upArrow: return Swipe(decision: .skip, folder: nil)
+        case .downArrow: return Swipe(decision: .move, folder: nil)
+        default:
+            guard let number = event.characters.flatMap(Int.init), session.pinnedFolders.indices.contains(number - 1) else { return nil }
+            return Swipe(decision: .move, folder: session.pinnedFolders[number - 1])
+        }
     }
 
     // MARK: Trackpad and Magic Mouse swipes
@@ -591,7 +635,7 @@ private struct SwipeIndicator: View {
     }
 }
 
-/// What the card stack remembers of a two-finger swipe in progress.
+/// What the card stack remembers of a two-finger swipe in progress, and what it listens with.
 private final class ScrollSwipeTracker {
     enum State {
         case idle
@@ -615,6 +659,7 @@ private final class ScrollSwipeTracker {
     }
 
     var monitor: Any?
+    var keyMonitor: Any?
     weak var window: NSWindow?
     /// The stack's frame in its window, to tell whether a trackpad swipe happens over the card.
     /// Kept here rather than as state, so the cards aren't redrawn whenever it changes.

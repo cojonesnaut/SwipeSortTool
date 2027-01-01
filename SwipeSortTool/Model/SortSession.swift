@@ -438,7 +438,7 @@ final class SortSession {
 
     /// Whether the keys and buttons act on the current card. They don't while something else is
     /// in front, where the same keys may be typing a name or moving through a list.
-    private var takesRequests: Bool {
+    var takesRequests: Bool {
         phase == .sorting && current != nil && !showSettings && errorMessage == nil && showAllOffer == nil && emptyTrashOffer == nil
             && emptyFolders == nil && similarFiles == nil && NSApp.modalWindow == nil
     }
