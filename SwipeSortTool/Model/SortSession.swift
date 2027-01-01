@@ -37,10 +37,49 @@ final class SortSession {
         var id: UUID { item.id }
     }
 
+    /// An empty folder moved to the Trash.
+    struct TrashedFolder: Sendable {
+        let url: URL
+        let trashURL: URL?
+    }
+
+    /// What the empty folders sheet shows.
+    struct EmptyFolderSearch {
+        let roots: [URL]
+        let name: String
+        /// The empty folders, or nil while looking.
+        var found: [URL]?
+        var trashed: [TrashedFolder] = []
+        /// What couldn't be done.
+        var problem: String?
+    }
+
+    /// One decision about several files.
+    struct Several {
+        struct File: Sendable {
+            let item: SortItem
+            /// Where it is now, when it was moved or trashed.
+            let url: URL?
+        }
+
+        let decision: Decision
+        var files: [File]
+        /// The queue as it was before.
+        let queue: [SortItem]
+        let position: Int
+    }
+
+    /// Why one of several files couldn't be moved.
+    struct FileProblem: LocalizedError {
+        let errorDescription: String?
+    }
+
     enum HistoryEntry {
         case decision(SortItem, Decision, trashURL: URL?)
         case moved(MovedFile)
         case renamed(from: SortItem, to: SortItem)
+        case cleanedFolders([TrashedFolder])
+        case several(Several)
         case beganReview(queue: [SortItem], skipped: [SortItem])
     }
 
@@ -50,6 +89,16 @@ final class SortSession {
         /// For a move, the folder asked for; nil means wherever a swipe down goes.
         var folder: URL? = nil
         let token = UUID()
+    }
+
+    /// Offers to show every file of what was opened again, those sorted earlier included.
+    struct ShowAllOffer {
+        let urls: [URL]
+        let name: String
+        /// How many files were sorted earlier.
+        let count: Int
+        /// Whether there was nothing else to show.
+        let nothingLeft: Bool
     }
 
     enum RestoreError: LocalizedError {
@@ -86,6 +135,8 @@ final class SortSession {
     private(set) var history: [HistoryEntry] = []
     private(set) var totalFiles = 0
     private(set) var pass = 1
+    /// Files of this folder left out because they were sorted in an earlier session.
+    private(set) var sortedEarlier = 0
     private(set) var recentFolders: [URL] = []
 
     /// The folders files can be moved to, in the order of the number keys.
@@ -119,8 +170,22 @@ final class SortSession {
     var showTrashPanel = false
     var showSettings = false
     var errorMessage: String?
+    var showAllOffer: ShowAllOffer?
+    var emptyFolders: EmptyFolderSearch?
+    private(set) var isTrashingFolders = false
+    /// Set to list the files like the current one as soon as no card is moving.
+    private(set) var wantsSimilar = false
+    /// What the sheet for several files offers.
+    private(set) var similarFiles: [FileGroup]?
+    /// Space freed in this and every earlier session.
+    private(set) var freedInAll = FreedSpace.load()
 
     @ObservationIgnored private var scanTask: Task<Void, Never>?
+    @ObservationIgnored private var emptyFolderTask: Task<Void, Never>?
+    @ObservationIgnored private var openedURLs: [URL] = []
+    /// What was remembered about the files sorted in this session, to take back with Undo.
+    @ObservationIgnored private var progressMarks: [UUID: SortProgress.Mark] = [:]
+    @ObservationIgnored private var toldProgressFailed = false
 
     init() {
         recentFolders = Self.loadRecents()
@@ -152,7 +217,7 @@ final class SortSession {
         switch history.last {
         case let .decision(_, decision, _): decision
         case .moved: .move
-        case .renamed, .beganReview, nil: nil
+        case .renamed, .cleanedFolders, .several, .beganReview, nil: nil
         }
     }
 
@@ -185,6 +250,7 @@ final class SortSession {
         resetDuplicates()
         isDemo = demo
         scanKind = kind
+        openedURLs = urls
         sourceURL = urls.count == 1 ? urls[0] : nil
         if demo {
             sourceName = "Demo Files"
@@ -207,12 +273,17 @@ final class SortSession {
     }
 
     private func scanForSorting(_ urls: [URL]) {
-        let options = ScanOptions.current
+        var options = ScanOptions.current
+        // The demo files are always new.
+        if isDemo { options.olderThan = nil }
         let reportProgress: @Sendable (Int) -> Void = { [weak self] count in
             Task { @MainActor in self?.scannedCount = count }
         }
+        let resumes = !isDemo
         let work = Task.detached(priority: .userInitiated) {
-            try FolderScanner.scan(urls, options: options, progress: reportProgress)
+            let found = try FolderScanner.scan(urls, options: options, progress: reportProgress)
+            let left = resumes ? SortProgress.unsorted(found) : found
+            return (left: left, sortedEarlier: found.count - left.count)
         }
         scanTask = Task { [weak self] in
             let result = await withTaskCancellationHandler {
@@ -222,12 +293,17 @@ final class SortSession {
             }
             guard let self, !Task.isCancelled, self.phase == .scanning else { return }
             switch result {
-            case .success(let items) where items.isEmpty:
-                self.errorMessage = "No files to sort were found. Hidden files, apps and system folders are skipped, and Settings may be filtering file types."
+            case .success(let found) where found.left.isEmpty:
+                if found.sortedEarlier > 0 {
+                    self.showAllOffer = ShowAllOffer(urls: urls, name: self.sourceName, count: found.sortedEarlier, nothingLeft: true)
+                } else {
+                    self.errorMessage = "No files to sort were found. Hidden files, apps and system folders are skipped, and Settings may be leaving files out by type or age."
+                }
                 self.phase = .home
-            case .success(let items):
-                self.queue = items
-                self.totalFiles = items.count
+            case .success(let found):
+                self.queue = found.left
+                self.totalFiles = found.left.count
+                self.sortedEarlier = found.sortedEarlier
                 self.position = 0
                 self.phase = .sorting
             case .failure(let error):
@@ -241,6 +317,8 @@ final class SortSession {
     private func scanForDuplicates(_ urls: [URL], minimumSize: Int64) {
         var options = ScanOptions.current
         options.order = .name
+        // A new copy of an old file is still a copy.
+        options.olderThan = nil
         let reportProgress: @Sendable (DuplicateProgress) -> Void = { [weak self] update in
             Task { @MainActor in
                 guard let self, self.phase == .scanning, self.scanKind == .duplicates else { return }
@@ -311,6 +389,7 @@ final class SortSession {
 
     private func resetSortState() {
         endRename()
+        closeSimilar()
         queue = []
         position = 0
         kept = []
@@ -325,6 +404,10 @@ final class SortSession {
         undoRequest = nil
         sourceURL = nil
         isDemo = false
+        openedURLs = []
+        sortedEarlier = 0
+        progressMarks = [:]
+        toldProgressFailed = false
     }
 
     private func resetDuplicates() {
@@ -340,7 +423,8 @@ final class SortSession {
     /// Whether the keys and buttons act on the current card. They don't while something else is
     /// in front, where the same keys may be typing a name or moving through a list.
     private var takesRequests: Bool {
-        phase == .sorting && current != nil && !showSettings && errorMessage == nil && NSApp.modalWindow == nil
+        phase == .sorting && current != nil && !showSettings && errorMessage == nil && showAllOffer == nil && emptyFolders == nil
+            && similarFiles == nil && NSApp.modalWindow == nil
     }
 
     /// Asks the card stack to animate the current card away, then record the decision.
@@ -366,7 +450,7 @@ final class SortSession {
                 var resulting: NSURL?
                 try FileManager.default.trashItem(at: item.url, resultingItemURL: &resulting)
                 trashURL = resulting as URL?
-                trashed.append(TrashedFile(item: item, trashURL: trashURL, date: .now))
+                addTrashed([(item, trashURL)])
             } catch {
                 errorMessage = "“\(item.name)” couldn’t be moved to the Trash. \(error.localizedDescription)"
                 return false
@@ -382,7 +466,16 @@ final class SortSession {
     private func advance(recording entry: HistoryEntry) {
         isRenaming = false
         history.append(entry)
-        position += 1
+        switch entry {
+        case let .decision(item, .keep, _): rememberSorted([.init(item: item)])
+        case let .moved(file): rememberSorted([.init(item: file.item, destination: file.url)])
+        default: break
+        }
+        goOn(by: 1)
+    }
+
+    private func goOn(by count: Int) {
+        position += count
         liveItemID = nil
         if current == nil && skipped.isEmpty {
             phase = .summary
@@ -409,6 +502,7 @@ final class SortSession {
             switch decision {
             case .keep:
                 if let index = kept.lastIndex(where: { $0.id == item.id }) { kept.remove(at: index) }
+                forgetSorted([item.id])
             case .skip:
                 if let index = skipped.lastIndex(where: { $0.id == item.id }) { skipped.remove(at: index) }
             case .delete:
@@ -418,7 +512,7 @@ final class SortSession {
                     errorMessage = error.localizedDescription
                     return false
                 }
-                trashed.removeAll { $0.item.id == item.id }
+                removeTrashed([item.id])
             case .move:
                 break
             }
@@ -435,6 +529,7 @@ final class SortSession {
                 return false
             }
             moved.removeAll { $0.id == file.id }
+            forgetSorted([file.id])
             position = max(position - 1, 0)
 
         case let .renamed(old, new):
@@ -445,6 +540,20 @@ final class SortSession {
                 return false
             }
             replaceItem(with: old)
+
+        case let .cleanedFolders(folders):
+            do {
+                try Self.putBack(folders)
+            } catch {
+                errorMessage = "The empty folders couldn’t be put back. \(error.localizedDescription)"
+                return false
+            }
+            history.removeLast()
+            if let search = emptyFolders { findEmptyFolders(in: search.roots, name: search.name) }
+            return true
+
+        case let .several(several):
+            return await undoSeveral(several)
 
         case let .beganReview(previousQueue, previousSkipped):
             queue = previousQueue
@@ -477,6 +586,210 @@ final class SortSession {
         phase = .summary
     }
 
+    // MARK: Resuming
+
+    /// Whether the files left over come up again when the same folder is opened.
+    var resumesLater: Bool { scanKind == .sort && !isDemo && leftForLater.contains { $0.root != nil } }
+
+    /// Remembers files that were kept or moved, so they aren't shown when their folder is opened
+    /// again.
+    private func rememberSorted(_ files: [SortProgress.Sorted]) {
+        guard scanKind == .sort, !isDemo else { return }
+        updateProgress { progressMarks.merge(try SortProgress.add(files)) { $1 } }
+    }
+
+    private func forgetSorted(_ ids: [UUID]) {
+        let marks = ids.compactMap { progressMarks.removeValue(forKey: $0) }
+        guard !marks.isEmpty else { return }
+        updateProgress { try SortProgress.remove(marks) }
+    }
+
+    /// Says so once when progress can't be saved. Sorting goes on regardless.
+    private func updateProgress(_ change: () throws -> Void) {
+        do {
+            try change()
+        } catch {
+            guard !toldProgressFailed else { return }
+            toldProgressFailed = true
+            errorMessage = "Your progress couldn’t be saved, so files you’ve sorted may show again when you reopen “\(sourceName)”. \(error.localizedDescription)"
+        }
+    }
+
+    /// Asks before showing the files sorted earlier again.
+    func offerToShowAll() {
+        guard phase == .sorting, sortedEarlier > 0, !isMovingFile else { return }
+        showAllOffer = ShowAllOffer(urls: openedURLs, name: sourceName, count: sortedEarlier, nothingLeft: false)
+    }
+
+    /// Opens the same folder again from the start, with every file.
+    func showAll(_ offer: ShowAllOffer) {
+        guard !isMovingFile else { return }
+        do {
+            try SortProgress.forget(offer.urls)
+            open(offer.urls)
+        } catch {
+            errorMessage = "The files sorted earlier can’t be shown again. \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: Several files at once
+
+    var canActOnSeveral: Bool { phase == .sorting && remaining > 1 && !isMovingFile }
+
+    /// Asks to list the files like the current one. The card stack does it once no card is moving.
+    func requestSimilar() {
+        guard takesRequests, canActOnSeveral, finishRename() else {
+            NSSound.beep()
+            return
+        }
+        wantsSimilar = true
+    }
+
+    func showSimilar() {
+        wantsSimilar = false
+        guard takesRequests, canActOnSeveral, let current else { return }
+        liveItemID = nil
+        similarFiles = FileGroup.like(current, in: Array(queue[position...]))
+    }
+
+    func closeSimilar() {
+        wantsSimilar = false
+        if !isMovingFile { similarFiles = nil }
+    }
+
+    /// Makes one decision about all of `chosen`. Files that can't be moved stay in the queue.
+    func decideSeveral(_ chosen: [SortItem], as decision: Decision, to folder: URL? = nil) async {
+        guard phase == .sorting, similarFiles != nil, !isMovingFile else { return }
+        let ids = Set(chosen.map(\.id))
+        let items = queue[position...].filter { ids.contains($0.id) }
+        guard !items.isEmpty else { return }
+
+        let outcomes: [Result<URL?, any Error>]
+        switch decision {
+        case .keep, .skip:
+            outcomes = items.map { _ in .success(nil) }
+        case .delete:
+            outcomes = await runOnEach(items, "Moving \(Self.files(items.count)) to the Trash…") { item in
+                do {
+                    var resulting: NSURL?
+                    try FileManager.default.trashItem(at: item.url, resultingItemURL: &resulting)
+                    return resulting as URL?
+                } catch {
+                    throw FileProblem(errorDescription: "“\(item.name)” couldn’t be moved to the Trash. \(error.localizedDescription)")
+                }
+            }
+        case .move:
+            guard let folder else { return }
+            outcomes = await runOnEach(items, "Moving \(Self.files(items.count)) to “\(folder.lastPathComponent)”…") { item in
+                try Self.move(item, to: folder)
+            }
+        }
+
+        var done: [Several.File] = []
+        var problems: [String] = []
+        for (item, outcome) in zip(items, outcomes) {
+            switch outcome {
+            case .success(let url): done.append(Several.File(item: item, url: url))
+            case .failure(let error): problems.append(error.localizedDescription)
+            }
+        }
+        similarFiles = nil
+        if !done.isEmpty { record(done, as: decision, to: folder) }
+        report(problems, "left where they are")
+    }
+
+    /// Puts the files decided about at the front of what's left, and goes on past them.
+    private func record(_ files: [Several.File], as decision: Decision, to folder: URL?) {
+        history.append(.several(Several(decision: decision, files: files, queue: queue, position: position)))
+        let items = files.map(\.item)
+        queue = Self.queue(queue, movingToFront: items, at: position)
+        switch decision {
+        case .keep:
+            kept += items
+            rememberSorted(items.map { .init(item: $0) })
+        case .skip:
+            skipped += items
+        case .delete:
+            addTrashed(files.map { ($0.item, $0.url) })
+        case .move:
+            guard let folder else { return }
+            moved += files.compactMap { file in file.url.map { MovedFile(item: file.item, folder: folder, url: $0) } }
+            lastMoveFolder = folder
+            rememberSorted(files.map { .init(item: $0.item, destination: $0.url) })
+        }
+        goOn(by: items.count)
+    }
+
+    /// Takes the whole decision back. Files that can't be put back stay decided, and stay in the
+    /// history to try again.
+    private func undoSeveral(_ several: Several) async -> Bool {
+        // Files put back from the Trash list since are in place already.
+        let inTrash = Set(trashed.map(\.id))
+        let away = switch several.decision {
+        case .keep, .skip: [Several.File]()
+        case .delete: several.files.filter { inTrash.contains($0.item.id) }
+        case .move: several.files
+        }
+        let wasTrashed = several.decision == .delete
+        let outcomes = away.isEmpty ? [] : await runOnEach(away, "Putting \(Self.files(away.count)) back…") { file in
+            let name = file.item.name
+            guard let url = file.url else { throw RestoreError.noTrashLocation(name) }
+            try Self.putBack(file.item, from: url, ifMissing: wasTrashed
+                ? .missing(name) : .missingFromFolder(name, folder: url.deletingLastPathComponent().lastPathComponent))
+            return nil
+        }
+        var stuck: [Several.File] = []
+        var problems: [String] = []
+        for (file, outcome) in zip(away, outcomes) {
+            guard case .failure(let error) = outcome else { continue }
+            stuck.append(file)
+            problems.append(error.localizedDescription)
+        }
+
+        let stuckIDs = Set(stuck.map(\.item.id))
+        let back = Set(several.files.map(\.item.id)).subtracting(stuckIDs)
+        kept.removeAll { back.contains($0.id) }
+        skipped.removeAll { back.contains($0.id) }
+        moved.removeAll { back.contains($0.id) }
+        removeTrashed(back)
+        forgetSorted(Array(back))
+
+        history.removeLast()
+        if !stuck.isEmpty {
+            history.append(.several(Several(decision: several.decision, files: stuck, queue: several.queue, position: several.position)))
+        }
+        queue = Self.queue(several.queue, movingToFront: stuck.map(\.item), at: several.position)
+        position = several.position + stuck.count
+        liveItemID = nil
+        phase = .sorting
+        report(problems, "not put back")
+        return stuck.isEmpty
+    }
+
+    private static func queue(_ queue: [SortItem], movingToFront items: [SortItem], at position: Int) -> [SortItem] {
+        let ids = Set(items.map(\.id))
+        return queue[..<position] + items + queue[position...].filter { !ids.contains($0.id) }
+    }
+
+    /// Runs `work` on each value off the main thread. One that fails doesn't stop the rest.
+    private func runOnEach<Value: Sendable>(
+        _ values: [Value], _ status: String, _ work: @escaping @Sendable (Value) throws -> URL?
+    ) async -> [Result<URL?, any Error>] {
+        (try? await runFileMove(status) { values.map { value in Result { try work(value) } } }) ?? []
+    }
+
+    /// Says which files couldn't be dealt with, the first few by name.
+    private func report(_ problems: [String], _ what: String) {
+        guard !problems.isEmpty else { return }
+        let more = problems.count > 6 ? "\nand \(problems.count - 6) more." : ""
+        errorMessage = "\(Self.files(problems.count)) \(problems.count == 1 ? what.replacingOccurrences(of: "they are", with: "it is") : what).\n"
+            + problems.prefix(6).joined(separator: "\n") + more
+    }
+
+    nonisolated private static func files(_ count: Int) -> String {
+        count == 1 ? "1 file" : "\(count.formatted()) files"
+    }
+
     // MARK: Moving to a folder
 
     /// Where a swipe down goes: the folder used last, or the first one pinned.
@@ -494,30 +807,47 @@ final class SortSession {
     /// Whether the current file can go to `folder`. Says why when it can't.
     func checkMove(to folder: URL) -> Bool {
         guard phase == .sorting, !isMovingFile, let item = current else { return false }
-        let name = folder.lastPathComponent
-        if !Self.isFolder(folder) {
-            errorMessage = "The folder “\(name)” can’t be found. It may have been moved or renamed, or its disk isn’t connected."
-        } else if item.url.deletingLastPathComponent().resolvingSymlinksInPath().path == folder.resolvingSymlinksInPath().path {
-            errorMessage = "“\(item.name)” is already in “\(name)”."
-        } else if FileManager.default.fileExists(atPath: folder.appending(path: item.name).path) {
-            errorMessage = "“\(name)” already has a file named “\(item.name)”, so this one was left where it is. Rename it to move it there."
-        } else {
-            return true
-        }
+        guard let problem = Self.problem(moving: item, to: folder) else { return true }
+        errorMessage = problem
         return false
+    }
+
+    /// Why `item` can't go to `folder`, or nil when it can.
+    nonisolated private static func problem(moving item: SortItem, to folder: URL) -> String? {
+        let name = folder.lastPathComponent
+        if !isFolder(folder) {
+            return "The folder “\(name)” can’t be found. It may have been moved or renamed, or its disk isn’t connected."
+        } else if item.url.deletingLastPathComponent().resolvingSymlinksInPath().path == folder.resolvingSymlinksInPath().path {
+            return "“\(item.name)” is already in “\(name)”."
+        } else if FileManager.default.fileExists(atPath: folder.appending(path: item.name).path) {
+            return "“\(name)” already has a file named “\(item.name)”, so this one was left where it is. Rename it to move it there."
+        }
+        return nil
+    }
+
+    /// Moves a file into `folder`, never over another one, and returns where it is now.
+    nonisolated private static func move(_ item: SortItem, to folder: URL) throws -> URL {
+        if let problem = problem(moving: item, to: folder) { throw FileProblem(errorDescription: problem) }
+        let destination = folder.appending(path: item.name, directoryHint: .notDirectory)
+        do {
+            try FileManager.default.moveItem(at: item.url, to: destination)
+        } catch {
+            throw FileProblem(errorDescription: "“\(item.name)” couldn’t be moved to “\(folder.lastPathComponent)”. \(error.localizedDescription)")
+        }
+        return destination
     }
 
     /// Moves the current file into `folder` and goes on to the next one. A file already there
     /// with the same name is never replaced.
     func moveCurrent(to folder: URL) async -> Bool {
         guard checkMove(to: folder), let item = current else { return false }
-        let destination = folder.appending(path: item.name, directoryHint: .notDirectory)
+        let destination: URL
         do {
-            try await runFileMove("Moving “\(item.name)” to “\(folder.lastPathComponent)”…") {
-                try FileManager.default.moveItem(at: item.url, to: destination)
+            destination = try await runFileMove("Moving “\(item.name)” to “\(folder.lastPathComponent)”…") {
+                try Self.move(item, to: folder)
             }
         } catch {
-            errorMessage = "“\(item.name)” couldn’t be moved to “\(folder.lastPathComponent)”. \(error.localizedDescription)"
+            errorMessage = error.localizedDescription
             return false
         }
         let file = MovedFile(item: item, folder: folder, url: destination)
@@ -528,12 +858,12 @@ final class SortSession {
     }
 
     /// Runs a move off the main thread. Until it ends the session stays where it is.
-    private func runFileMove(_ status: String, _ move: @escaping @Sendable () throws -> Void) async throws {
+    private func runFileMove<Outcome: Sendable>(_ status: String, _ move: @escaping @Sendable () throws -> Outcome) async throws -> Outcome {
         let task = Task.detached(priority: .userInitiated) { try move() }
         fileMoveStatus = status
-        fileMove = task
+        fileMove = Task.detached { _ = try await task.value }
         defer { fileMove = nil }
-        try await task.value
+        return try await task.value
     }
 
     // MARK: Renaming
@@ -828,7 +1158,7 @@ final class SortSession {
             duplicateSelection.remove(item.id)
             switch result {
             case .success(let trashURL):
-                trashed.append(TrashedFile(item: item, trashURL: trashURL, date: .now))
+                addTrashed([(item, trashURL)])
             case .failure(let reason):
                 failures.append("“\(item.name)”: \(reason.message)")
             }
@@ -893,7 +1223,136 @@ final class SortSession {
         phase = .duplicates
     }
 
+    // MARK: Empty folders
+
+    /// Asks which folders to look for empty ones in.
+    func chooseFoldersToCleanUp() {
+        guard !isMovingFile, emptyFolders == nil, !showSettings, errorMessage == nil, showAllOffer == nil,
+              NSApp.modalWindow == nil else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Find Empty Folders"
+        panel.message = "Choose one or more folders to look for empty folders in."
+        guard panel.runModal() == .OK, let first = panel.urls.first else { return }
+        let name = panel.urls.count == 1 ? FileManager.default.displayName(atPath: first.path) : "\(panel.urls.count) Folders"
+        findEmptyFolders(in: panel.urls, name: name)
+    }
+
+    /// Opens the sheet and fills it with the empty folders in `roots`.
+    func findEmptyFolders(in roots: [URL], name: String) {
+        emptyFolders = EmptyFolderSearch(roots: roots, name: name)
+        emptyFolderTask?.cancel()
+        let kept = pinnedFolders
+        let work = Task.detached(priority: .userInitiated) { try EmptyFolders.find(in: roots, keeping: kept) }
+        emptyFolderTask = Task { [weak self] in
+            let result = await withTaskCancellationHandler { await work.result } onCancel: { work.cancel() }
+            guard let self, !Task.isCancelled, self.emptyFolders != nil else { return }
+            switch result {
+            case .success(let found):
+                self.emptyFolders?.found = found
+            case .failure(let error):
+                self.emptyFolders?.found = []
+                self.emptyFolders?.problem = error.localizedDescription
+            }
+        }
+    }
+
+    /// The same for what was just sorted.
+    func cleanUpSortedFolders() {
+        findEmptyFolders(in: sortedFolders, name: sourceName)
+    }
+
+    /// How many empty folders are in what was just sorted.
+    func countLeftoverEmptyFolders() async -> Int {
+        let roots = sortedFolders, kept = pinnedFolders
+        guard !roots.isEmpty else { return 0 }
+        return await Task.detached(priority: .utility) { (try? EmptyFolders.find(in: roots, keeping: kept).count) ?? 0 }.value
+    }
+
+    /// The opened folders, unless Settings leaves their subfolders out.
+    private var sortedFolders: [URL] {
+        ScanOptions.current.includeSubfolders ? openedURLs.filter(Self.isFolder) : []
+    }
+
+    func closeEmptyFolders() {
+        guard !isTrashingFolders else { return }
+        emptyFolderTask?.cancel()
+        emptyFolders = nil
+    }
+
+    /// Moves `folders` to the Trash. Each is looked into again first, and stays if something has
+    /// been put in it since.
+    func trashEmptyFolders(_ folders: [URL]) async {
+        guard emptyFolders != nil, !isTrashingFolders, !folders.isEmpty else { return }
+        isTrashingFolders = true
+        defer { isTrashingFolders = false }
+        let kept = pinnedFolders
+        let (moved, problems) = await Task.detached(priority: .userInitiated) {
+            var moved: [TrashedFolder] = []
+            var problems: [String] = []
+            for folder in folders {
+                guard EmptyFolders.isEmpty(folder, keeping: kept) else {
+                    problems.append("“\(folder.lastPathComponent)” isn’t empty any more, so it was left where it is.")
+                    continue
+                }
+                do {
+                    var resulting: NSURL?
+                    try FileManager.default.trashItem(at: folder, resultingItemURL: &resulting)
+                    moved.append(TrashedFolder(url: folder, trashURL: resulting as URL?))
+                } catch {
+                    problems.append("“\(folder.lastPathComponent)” couldn’t be moved to the Trash. \(error.localizedDescription)")
+                }
+            }
+            return (moved, problems)
+        }.value
+        emptyFolders?.trashed = moved
+        emptyFolders?.problem = problems.isEmpty ? nil : problems.prefix(3).joined(separator: "\n")
+            + (problems.count > 3 ? "\nand \(problems.count - 3) more." : "")
+        if !moved.isEmpty, phase == .sorting || phase == .summary { history.append(.cleanedFolders(moved)) }
+    }
+
+    /// Puts back the folders the sheet just moved to the Trash.
+    func putBackEmptyFolders() async {
+        guard let search = emptyFolders, !search.trashed.isEmpty, !isTrashingFolders else { return }
+        if case .cleanedFolders = history.last {
+            await undo()
+            return
+        }
+        do {
+            try Self.putBack(search.trashed)
+            findEmptyFolders(in: search.roots, name: search.name)
+        } catch {
+            emptyFolders?.problem = "The folders couldn’t be put back. \(error.localizedDescription)"
+        }
+    }
+
+    /// An empty folder no longer in the Trash is made again.
+    nonisolated private static func putBack(_ folders: [TrashedFolder]) throws {
+        let fm = FileManager.default
+        for folder in folders where !fm.fileExists(atPath: folder.url.path) {
+            try fm.createDirectory(at: folder.url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if let trashURL = folder.trashURL, fm.fileExists(atPath: trashURL.path) {
+                try fm.moveItem(at: trashURL, to: folder.url)
+            } else {
+                try fm.createDirectory(at: folder.url, withIntermediateDirectories: false)
+            }
+        }
+    }
+
     // MARK: Trash
+
+    private func addTrashed(_ files: [(item: SortItem, trashURL: URL?)]) {
+        trashed += files.map { TrashedFile(item: $0.item, trashURL: $0.trashURL, date: .now) }
+        if !isDemo { freedInAll.add(files.map(\.item.size)) }
+    }
+
+    private func removeTrashed(_ ids: Set<UUID>) {
+        let sizes = trashed.filter { ids.contains($0.id) }.map(\.item.size)
+        trashed.removeAll { ids.contains($0.id) }
+        if !isDemo, !sizes.isEmpty { freedInAll.takeBack(sizes) }
+    }
 
     /// Brings a file back from the Trash from the session trash list. It then counts as kept.
     func restore(_ file: TrashedFile) {
@@ -903,8 +1362,9 @@ final class SortSession {
             errorMessage = error.localizedDescription
             return
         }
-        trashed.removeAll { $0.id == file.id }
+        removeTrashed([file.id])
         kept.append(file.item)
+        rememberSorted([.init(item: file.item)])
         if let index = history.lastIndex(where: {
             if case let .decision(item, .delete, _) = $0 { return item.id == file.item.id }
             return false
@@ -976,7 +1436,7 @@ final class SortSession {
         UserDefaults.standard.removeObject(forKey: Self.recentsKey)
     }
 
-    static func isFolder(_ url: URL) -> Bool {
+    nonisolated static func isFolder(_ url: URL) -> Bool {
         let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
         return values?.isDirectory == true && values?.isPackage != true
     }

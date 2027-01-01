@@ -66,6 +66,9 @@ struct CardStackView: View {
         .onChange(of: session.wantsRename) { _, wanted in
             if wanted, !isAnimating { session.beginRename() }
         }
+        .onChange(of: session.wantsSimilar) { _, wanted in
+            if wanted, !isAnimating { session.showSimilar() }
+        }
         .onChange(of: trackpadFingers) { updateTouchDelivery() }
         .onChange(of: mouseFingers) { updateTouchDelivery() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -495,6 +498,8 @@ struct CardStackView: View {
             fly(next.decision, to: next.folder)
         } else if session.wantsRename {
             session.beginRename()
+        } else if session.wantsSimilar {
+            session.showSimilar()
         }
     }
 
@@ -502,6 +507,7 @@ struct CardStackView: View {
     private func returnCard() {
         queued.removeAll()
         if !session.isRenaming { session.cancelRename() }
+        if session.wantsSimilar { session.closeSimilar() }
         withAnimation(.spring(duration: 0.45, bounce: 0.3)) { offset = .zero }
     }
 

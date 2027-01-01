@@ -19,6 +19,14 @@ struct HomeView: View {
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 580)
+                    if session.freedInAll.bytes > 0 {
+                        let files = session.freedInAll.files
+                        Label("\(Formatting.bytes(session.freedInAll.bytes)) freed so far · \(files == 1 ? "1 file" : "\(files.formatted()) files")",
+                              systemImage: "internaldrive")
+                            .font(.headline)
+                            .foregroundStyle(.green)
+                            .help("Everything you’ve moved to the Trash with SwipeSortTool, less what you put back")
+                    }
                 }
 
                 GlassEffectContainer(spacing: 16) {

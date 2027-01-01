@@ -3,6 +3,7 @@ import SwiftUI
 struct SummaryView: View {
     @Environment(SortSession.self) private var session
     @State private var appeared = false
+    @State private var emptyFolderCount = 0
 
     var body: some View {
         ScrollView {
@@ -46,6 +47,16 @@ struct SummaryView: View {
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 560)
+                }
+
+                if emptyFolderCount > 0 {
+                    Button {
+                        session.cleanUpSortedFolders()
+                    } label: {
+                        Label("Clean Up \(EmptyFoldersView.count(emptyFolderCount).capitalized)…", systemImage: "folder.badge.minus")
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.large)
                 }
 
                 GlassEffectContainer(spacing: 12) {
@@ -93,13 +104,24 @@ struct SummaryView: View {
             .frame(maxWidth: .infinity)
         }
         .onAppear { appeared = true }
+        // Cleaning up and undoing it both change the history.
+        .task(id: session.history.count) {
+            let count = await session.countLeftoverEmptyFolders()
+            if !Task.isCancelled { emptyFolderCount = count }
+        }
     }
 
     private var headline: String {
+        session.resumesLater ? "\(sorted) Open it again to go on with the rest." : sorted
+    }
+
+    private var sorted: String {
         let sorted = session.kept.count + session.trashed.count + session.moved.count
         let files = sorted == 1 ? "1 file" : "\(sorted.formatted()) files"
         if session.trashedBytes > 0 {
-            return "You sorted \(files) in \(session.sourceName) and cleared \(Formatting.bytes(session.trashedBytes))."
+            let total = session.freedInAll.bytes
+            let inAll = total > session.trashedBytes && !session.isDemo ? " That makes \(Formatting.bytes(total)) freed so far." : ""
+            return "You sorted \(files) in \(session.sourceName) and cleared \(Formatting.bytes(session.trashedBytes)).\(inAll)"
         }
         return "You sorted \(files) in \(session.sourceName)."
     }

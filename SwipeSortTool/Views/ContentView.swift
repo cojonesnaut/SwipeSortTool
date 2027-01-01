@@ -29,6 +29,18 @@ struct ContentView: View {
         .sheet(isPresented: $session.showSettings) {
             SettingsView(availableHeight: windowHeight)
         }
+        .sheet(isPresented: Binding(
+            get: { session.emptyFolders != nil },
+            set: { if !$0 { session.closeEmptyFolders() } }
+        )) {
+            if let search = session.emptyFolders { EmptyFoldersView(search: search) }
+        }
+        .sheet(isPresented: Binding(
+            get: { session.similarFiles != nil },
+            set: { if !$0 { session.closeSimilar() } }
+        )) {
+            if let groups = session.similarFiles { SimilarFilesView(groups: groups) }
+        }
         .inspector(isPresented: $session.showTrashPanel) {
             TrashPanel()
                 .inspectorColumnWidth(min: 270, ideal: 310, max: 420)
@@ -45,6 +57,35 @@ struct ContentView: View {
         } message: { message in
             Text(message)
         }
+        .alert(
+            session.showAllOffer.map(showAllTitle) ?? "",
+            isPresented: Binding(
+                get: { session.showAllOffer != nil },
+                set: { if !$0 { session.showAllOffer = nil } }
+            ),
+            presenting: session.showAllOffer
+        ) { offer in
+            // Showing all forgets what was sorted, so Return does it only when it was asked for.
+            if offer.nothingLeft {
+                Button("OK", role: .cancel) {}
+                    .keyboardShortcut(.defaultAction)
+                Button("Show All Again") { session.showAll(offer) }
+            } else {
+                Button("Show All") { session.showAll(offer) }
+                    .keyboardShortcut(.defaultAction)
+                Button("Cancel", role: .cancel) {}
+            }
+        } message: { offer in
+            let files = offer.count == 1 ? "file" : "\(offer.count.formatted()) files"
+            let filtered = ScanOptions.current.isFiltered ? " Settings is leaving out some files by type or age." : ""
+            Text(offer.nothingLeft
+                 ? "You’ve already sorted the \(files) here. Anything added later shows up when you open it again.\(filtered)"
+                 : "The \(files) you sorted earlier will come up again too. The files themselves don’t change.")
+        }
+    }
+
+    private func showAllTitle(_ offer: SortSession.ShowAllOffer) -> String {
+        offer.nothingLeft ? "Nothing left to sort in “\(offer.name)”" : "Show every file in “\(offer.name)” again?"
     }
 
     private var subtitle: String {

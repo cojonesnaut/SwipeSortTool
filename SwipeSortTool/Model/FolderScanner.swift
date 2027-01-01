@@ -15,7 +15,7 @@ enum FolderScanner {
     private static let keys: [URLResourceKey] = [
         .isRegularFileKey, .isDirectoryKey, .isPackageKey, .isSymbolicLinkKey,
         .fileSizeKey, .creationDateKey, .contentModificationDateKey,
-        .contentTypeKey, .localizedTypeDescriptionKey,
+        .contentTypeKey, .localizedTypeDescriptionKey, .fileIdentifierKey,
     ]
 
     enum ScanError: LocalizedError {
@@ -39,12 +39,12 @@ enum FolderScanner {
         var seen = Set<String>()
         var counted = 0
 
-        func consider(_ url: URL, values: URLResourceValues, base: URL) {
+        func consider(_ url: URL, values: URLResourceValues, base: URL, root: URL?) {
             guard values.isRegularFile == true, values.isSymbolicLink != true else { return }
             guard seen.insert(url.standardizedFileURL.path).inserted else { return }
             counted += 1
             if counted % 50 == 0 { progress(counted) }
-            items.append(makeItem(url, values: values, base: base))
+            items.append(makeItem(url, values: values, base: base, root: root))
         }
 
         for root in roots {
@@ -54,7 +54,7 @@ enum FolderScanner {
 
             guard isFolder else {
                 if let rootValues {
-                    consider(root, values: rootValues, base: root.deletingLastPathComponent())
+                    consider(root, values: rootValues, base: root.deletingLastPathComponent(), root: nil)
                 }
                 continue
             }
@@ -80,22 +80,25 @@ enum FolderScanner {
                     }
                     continue
                 }
-                consider(url, values: values, base: root)
+                consider(url, values: values, base: root, root: root)
             }
         }
 
         progress(counted)
         items = items.filter { options.filter.includes($0.kind) }
+        if let date = options.olderThan { items = items.filter { $0.isOlder(than: date) } }
         sort(&items, by: options.order)
         return items
     }
 
-    private static func makeItem(_ url: URL, values: URLResourceValues, base: URL) -> SortItem {
+    private static func makeItem(_ url: URL, values: URLResourceValues, base: URL, root: URL?) -> SortItem {
         let (kind, typeName) = type(of: url, values: values)
         return SortItem(
             id: UUID(),
             url: url,
             folder: relativeFolder(of: url, base: base),
+            root: root,
+            fileID: values.fileIdentifier,
             size: Int64(values.fileSize ?? 0),
             created: values.creationDate,
             modified: values.contentModificationDate,

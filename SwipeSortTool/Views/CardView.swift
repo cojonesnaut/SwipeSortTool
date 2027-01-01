@@ -126,6 +126,8 @@ private struct CardInfoBar: View {
             } else if isFront {
                 HStack(spacing: 2) {
                     iconButton("pencil", help: "Rename (Return)") { session.requestRename() }
+                    iconButton("square.stack", help: "Several files like this one (⇧⌘A)") { session.requestSimilar() }
+                        .disabled(!session.canActOnSeveral)
                     if item.kind.supportsLivePreview {
                         iconButton(session.isCurrentLive ? "eye.fill" : "eye", help: "Live preview (Space)") {
                             session.toggleLivePreview()

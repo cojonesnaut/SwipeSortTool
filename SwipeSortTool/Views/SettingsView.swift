@@ -18,6 +18,7 @@ struct SettingsView: View {
     @AppStorage(SettingsKey.sortOrder) private var sortOrder: SortOrder = .newestFirst
     @AppStorage(SettingsKey.includeSubfolders) private var includeSubfolders = true
     @AppStorage(SettingsKey.fileFilter) private var fileFilter: FileFilter = .all
+    @AppStorage(SettingsKey.minimumAge) private var minimumAge: MinimumAge = .any
     @AppStorage(SettingsKey.duplicateMinimumSize) private var duplicateMinimumSize: DuplicateMinimumSize = .hundredKB
     @AppStorage(SettingsKey.trackpadSwipeFingers) private var trackpadFingers: TrackpadSwipeFingers = .two
     @AppStorage(SettingsKey.mouseSwipeFingers) private var mouseFingers: MouseSwipeFingers = .one
@@ -87,13 +88,22 @@ struct SettingsView: View {
 
     private var generalForm: some View {
         Form {
-            Section("Scanning") {
+            Section {
                 Toggle("Include files in subfolders", isOn: $includeSubfolders)
                 Picker("Show", selection: $fileFilter) {
                     ForEach(FileFilter.allCases) { filter in
                         Text(filter.title).tag(filter)
                     }
                 }
+                Picker("Age", selection: $minimumAge) {
+                    ForEach(MinimumAge.allCases) { age in
+                        Text(age.title).tag(age)
+                    }
+                }
+            } header: {
+                Text("Scanning")
+            } footer: {
+                note("A file’s age counts from when it was created or last changed, whichever is later. Finding duplicates looks at files of any age.")
             }
 
             Section("Order") {

@@ -40,10 +40,19 @@ private struct ProgressHeader: View {
                          : "Sorting \(session.sourceName)")
                         .font(.headline)
                         .lineLimit(1)
-                    Text(positionText)
-                        .font(.subheadline.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .contentTransition(.numericText())
+                    HStack(spacing: 6) {
+                        Text(positionText)
+                            .contentTransition(.numericText())
+                        if session.sortedEarlier > 0, !session.isReviewing {
+                            Text("· \(session.sortedEarlier.formatted()) sorted earlier")
+                            Button("Show All…") { session.offerToShowAll() }
+                                .buttonStyle(.link)
+                                .help("Show the files you already sorted again too")
+                        }
+                    }
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
                 }
                 Spacer(minLength: 12)
                 StatChip(decision: .keep, count: session.kept.count)

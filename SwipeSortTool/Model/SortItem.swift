@@ -106,6 +106,10 @@ struct SortItem: Identifiable, Hashable, Sendable {
     private(set) var url: URL
     /// Folder path shown on the card, relative to the folder being sorted.
     let folder: String
+    /// The opened folder it was found in, or nil when the file was picked on its own.
+    let root: URL?
+    /// The file's number on its disk.
+    let fileID: UInt64?
     let size: Int64
     let created: Date?
     let modified: Date?
@@ -124,6 +128,12 @@ struct SortItem: Identifiable, Hashable, Sendable {
 
     /// The earliest known date for the file, which is usually when it was made.
     var displayDate: Date? { [created, modified].compactMap { $0 }.min() }
+
+    /// Whether the file was both created and last changed before `date`.
+    func isOlder(than date: Date) -> Bool {
+        guard let latest = [created, modified].compactMap({ $0 }).max() else { return false }
+        return latest < date
+    }
 
     /// The end of the name that renaming leaves alone, such as ".pdf", so a file can't lose its
     /// type by accident. Empty when macOS doesn't know the extension, as in "Report 1.2".
@@ -154,6 +164,7 @@ enum SettingsKey {
     static let sortOrder = "sortOrder"
     static let includeSubfolders = "includeSubfolders"
     static let fileFilter = "fileFilter"
+    static let minimumAge = "minimumAge"
     static let duplicateMinimumSize = "duplicateMinimumSize"
     static let trackpadSwipeFingers = "trackpadSwipeFingers"
     static let mouseSwipeFingers = "mouseSwipeFingers"
@@ -291,16 +302,49 @@ enum FileFilter: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// How old files must be to be shown, in months.
+enum MinimumAge: Int, CaseIterable, Identifiable, Sendable {
+    case any = 0
+    case oneMonth = 1
+    case threeMonths = 3
+    case sixMonths = 6
+    case oneYear = 12
+    case twoYears = 24
+
+    var id: Int { rawValue }
+
+    var title: String {
+        switch self {
+        case .any: "Any age"
+        case .oneMonth: "Older than 1 month"
+        case .threeMonths: "Older than 3 months"
+        case .sixMonths: "Older than 6 months"
+        case .oneYear: "Older than 1 year"
+        case .twoYears: "Older than 2 years"
+        }
+    }
+
+    /// Files must be from before this date, or nil for any age.
+    var cutoff: Date? {
+        self == .any ? nil : Calendar.current.date(byAdding: .month, value: -rawValue, to: .now)
+    }
+}
+
 struct ScanOptions: Sendable {
     var includeSubfolders = true
     var filter: FileFilter = .all
+    var olderThan: Date?
     var order: SortOrder = .newestFirst
+
+    /// Whether files are left out by type or age.
+    var isFiltered: Bool { filter != .all || olderThan != nil }
 
     static var current: ScanOptions {
         let defaults = UserDefaults.standard
         return ScanOptions(
             includeSubfolders: defaults.object(forKey: SettingsKey.includeSubfolders) as? Bool ?? true,
             filter: FileFilter(rawValue: defaults.string(forKey: SettingsKey.fileFilter) ?? "") ?? .all,
+            olderThan: MinimumAge(rawValue: defaults.integer(forKey: SettingsKey.minimumAge))?.cutoff,
             order: SortOrder(rawValue: defaults.string(forKey: SettingsKey.sortOrder) ?? "") ?? .newestFirst
         )
     }

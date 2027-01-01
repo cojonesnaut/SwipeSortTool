@@ -6,7 +6,11 @@ Go through a folder card by card. Keep what matters, send the rest to the Trash,
 
 - **Swipe to decide:** right to keep, left to move to the Trash, up to decide later, down to move to a folder. Works with the trackpad, Magic Mouse, arrow keys or the buttons under the card.
 - **File as you go:** pin up to nine folders under the card and send files to them with the keys 1 to 9, a click, or a swipe down for the one you used last. A file already there with the same name is never replaced.
+- **Several at once:** from any card, list the files like it, such as all installers or everything in the same folder, and keep, move or trash them together. One undo takes it all back.
 - **Rename on the card:** press Return or click the name, type a new one and carry on. The extension stays as it is, and undo brings the old name back.
+- **Stop any time:** open a folder again and it shows only what's left: files you haven't reached, set aside for later, or added since.
+- **Only the old stuff:** show only files older than a month, six months or up to two years.
+- **Empty folders:** find the ones sorting leaves behind and move them to the Trash together. They can be put back too.
 - **See what you're sorting:** live previews of images, video, audio, PDFs and text, with Quick Look for everything else.
 - **Find duplicates:** files are matched by their contents, not their names.
 - **Nothing is lost:** undo any decision, and removed files go to the Trash, so you can put them back until you empty it.

@@ -50,7 +50,7 @@ struct SortCommands: Commands {
     /// keys once it is open, but one pressed just before that must not decide about the file.
     private func act(_ action: () -> Void) {
         let isKey = NSApp.currentEvent?.type == .keyDown
-        if session.wantsRename || session.isRenaming && isKey { return }
+        if session.wantsRename || session.wantsSimilar || session.isRenaming && isKey { return }
         action()
     }
 
@@ -69,6 +69,7 @@ struct SortCommands: Commands {
                 .keyboardShortcut("o")
             Button("Find Duplicates…") { session.findDuplicates() }
                 .keyboardShortcut("d", modifiers: [.command, .shift])
+            Button("Clean Up Empty Folders…") { session.chooseFoldersToCleanUp() }
             Button("Try Demo Files") { session.startDemo() }
             Button("Find Duplicates in Demo Files") { session.startDemo(for: .duplicates) }
             Divider()
@@ -108,6 +109,8 @@ struct SortCommands: Commands {
             Divider()
             Button("Rename") { session.requestRename() }
                 .keyboardShortcut(.return, modifiers: [])
+            Button("Several Files at Once…") { session.requestSimilar() }
+                .keyboardShortcut("a", modifiers: [.command, .shift])
             Button("Toggle Live Preview") { act { session.toggleLivePreview() } }
                 .keyboardShortcut(.space, modifiers: [])
             Button("Open in Default App") { session.openCurrent() }
