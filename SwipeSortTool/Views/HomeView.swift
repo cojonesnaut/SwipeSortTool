@@ -3,6 +3,8 @@ import SwiftUI
 struct HomeView: View {
     @Environment(SortSession.self) private var session
     @State private var isDropTargeted = false
+    /// How wide the row of Quick start buttons is. The boxes and keys take the same width.
+    @State private var columnWidth: CGFloat = 584
 
     var body: some View {
         ScrollView {
@@ -55,6 +57,7 @@ struct HomeView: View {
                 quickPlaces
                 if !session.recentFolders.isEmpty { recents }
                 HowItWorks()
+                    .frame(width: columnWidth)
                 privacyNote
             }
             .padding(.horizontal, 40)
@@ -80,7 +83,7 @@ struct HomeView: View {
                 .font(.headline)
                 .foregroundStyle(isDropTargeted ? .primary : .secondary)
         }
-        .frame(maxWidth: 560)
+        .frame(width: columnWidth)
         .padding(.vertical, 26)
         .background {
             RoundedRectangle(cornerRadius: 26, style: .continuous)
@@ -117,6 +120,7 @@ struct HomeView: View {
                         }
                     }
                 }
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { columnWidth = $0 }
             }
         }
     }
@@ -167,7 +171,7 @@ struct HomeView: View {
             }
         }
         .padding(14)
-        .frame(maxWidth: 560)
+        .frame(width: columnWidth)
         .glassEffect(.regular, in: .rect(cornerRadius: 24))
     }
 
@@ -254,41 +258,59 @@ private struct HeroGlyph: View {
     }
 }
 
+/// What each swipe does, laid out like the arrow keys that do the same.
 private struct HowItWorks: View {
+    private let spacing: CGFloat = 12
+
     var body: some View {
-        GlassEffectContainer(spacing: 14) {
-            HStack(spacing: 14) {
-                tile(decision: .delete, key: "←", gesture: "Swipe left", detail: "Moves the file to the Trash")
-                tile(decision: .skip, key: "↑", gesture: "Swipe up", detail: "Set it aside to review at the end")
-                tile(decision: .move, key: "↓", gesture: "Swipe down", detail: "Files it in a folder you pin")
-                tile(decision: .keep, key: "→", gesture: "Swipe right", detail: "Leaves the file where it is")
+        VStack(spacing: 12) {
+            Text("Swipe a file, or press an arrow key")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.secondary)
+            GlassEffectContainer(spacing: spacing) {
+                Grid(horizontalSpacing: spacing, verticalSpacing: spacing) {
+                    GridRow {
+                        gap
+                        key("arrow.up", "Up", decision: .skip, detail: "Sets it aside for the end")
+                        gap
+                    }
+                    GridRow {
+                        key("arrow.left", "Left", decision: .delete, detail: "Moves the file to the Trash")
+                        key("arrow.down", "Down", decision: .move, detail: "Files it in a folder you pin")
+                        key("arrow.right", "Right", decision: .keep, detail: "Leaves the file where it is")
+                    }
+                }
             }
         }
-        .frame(maxWidth: 900)
     }
 
-    private func tile(decision: Decision, key: String, gesture: String, detail: String) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Image(systemName: decision.symbol)
-                    .font(.title2.weight(.semibold))
-                    .foregroundStyle(decision.tint)
-                Spacer()
-                Text(key)
-                    .font(.system(.body, design: .rounded).weight(.bold))
-                    .frame(width: 30, height: 26)
-                    .background(.primary.opacity(0.08), in: .rect(cornerRadius: 7))
-            }
-            Text("\(gesture) · \(decision.title)")
+    /// The empty place beside the up key.
+    private var gap: some View {
+        Color.clear.gridCellUnsizedAxes(.vertical)
+    }
+
+    private func key(_ arrow: String, _ direction: String, decision: Decision, detail: String) -> some View {
+        VStack(spacing: 7) {
+            // Set heights keep the keys alike, as the symbols differ in theirs.
+            Image(systemName: arrow)
+                .font(.title2.weight(.bold))
+                .frame(height: 22)
+            Label(decision.title, systemImage: decision.symbol)
                 .font(.headline)
+                .foregroundStyle(decision.tint)
+                .frame(height: 20)
             Text(detail)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
         }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 16)
+        .frame(maxWidth: .infinity)
         .glassEffect(.regular, in: .rect(cornerRadius: 22))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(direction): \(decision.title). \(detail)")
     }
 }
 
