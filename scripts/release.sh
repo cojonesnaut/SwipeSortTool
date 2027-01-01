@@ -26,6 +26,12 @@ xcodebuild -project "$APP_NAME.xcodeproj" -scheme "$APP_NAME" -configuration Rel
 APP="$DERIVED/Build/Products/Release/$APP_NAME.app"
 [[ -d "$APP" ]] || { echo "Build failed: no $APP" >&2; exit 1; }
 codesign --verify --deep --strict "$APP"
+# Debugging information holds the paths of the source, and with them the name of this Mac's user.
+# Release builds strip it; this makes sure none of it goes out.
+if grep -rqaF "$HOME" "$APP"; then
+    echo "Not released: the app contains paths from $HOME" >&2
+    exit 1
+fi
 
 VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Contents/Info.plist")
 BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Contents/Info.plist")
