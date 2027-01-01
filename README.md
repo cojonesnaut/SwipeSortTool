@@ -13,7 +13,7 @@ Go through a folder card by card. Keep what matters, send the rest to the Trash,
 - **Empty folders:** find the ones sorting leaves behind and move them to the Trash together. They can be put back too.
 - **See what you're sorting:** live previews of images, video, audio, PDFs and text, with Quick Look for everything else.
 - **Find duplicates:** files are matched by their contents, not their names.
-- **Nothing is lost:** undo any decision, and removed files go to the Trash and stay listed in the Trash panel, so you can put them back until you empty it.
+- **Nothing is lost:** undo any decision, and removed files go to the Trash and stay listed in the Trash panel, so you can put them back until you empty it. Empty Trash (⇧⌘⌫) deletes only the files listed there, after asking.
 - **Private:** everything happens on your Mac. The only time it goes online is to check for updates.
 
 Requires macOS 26 or later.

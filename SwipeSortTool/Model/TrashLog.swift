@@ -17,7 +17,7 @@ struct TrashedFile: Identifiable, Codable, Sendable {
         self.trashURL = trashURL
         self.whileSorting = whileSorting
         date = .now
-        if let trashURL, case .file(let stamp) = Self.look(at: trashURL) { self.stamp = stamp } else { stamp = nil }
+        if let trashURL, case .file(let stamp, _) = Self.look(at: trashURL) { self.stamp = stamp } else { stamp = nil }
     }
 
     /// Whether the file has left the Trash: it was emptied, or put back in Finder. A file that
@@ -25,7 +25,7 @@ struct TrashedFile: Identifiable, Codable, Sendable {
     var isGone: Bool {
         guard let trashURL else { return false }
         switch Self.look(at: trashURL) {
-        case .file(let found): return stamp.map { !$0.matches(found) } ?? false
+        case .file(let found, _): return stamp.map { !$0.matches(found) } ?? false
         case .missing: return !isDiskMissing
         case .unknown: return false
         }
@@ -46,12 +46,43 @@ struct TrashedFile: Identifiable, Codable, Sendable {
         func matches(_ other: Stamp) -> Bool { number == other.number || modified == other.modified }
     }
 
-    private enum Look { case file(Stamp), missing, unknown }
+    private enum Look { case file(Stamp, size: Int64), missing, unknown }
 
     private static func look(at url: URL) -> Look {
         var info = stat()
         guard lstat(url.path, &info) == 0 else { return errno == ENOENT || errno == ENOTDIR ? .missing : .unknown }
-        return .file(Stamp(number: UInt64(info.st_ino), modified: info.st_mtimespec.tv_sec * 1_000_000_000 + info.st_mtimespec.tv_nsec))
+        return .file(Stamp(number: UInt64(info.st_ino), modified: info.st_mtimespec.tv_sec * 1_000_000_000 + info.st_mtimespec.tv_nsec),
+                     size: Int64(info.st_size))
+    }
+
+    enum Deletion: Sendable {
+        case deleted
+        /// It had left the Trash already.
+        case gone
+        /// It's still in the Trash, for this reason.
+        case left(String)
+    }
+
+    /// Deletes the file for good. As it can't be brought back, this is stricter than `isGone`: only
+    /// a file in the Trash goes, and only when it is the one moved there, unchanged since.
+    func delete() -> Deletion {
+        guard let trashURL, trashURL.pathComponents.dropLast().contains(where: { $0 == ".Trash" || $0 == ".Trashes" }) else {
+            return .left("“\(item.name)” couldn’t be found in the Trash.")
+        }
+        if isDiskMissing { return .left("“\(item.name)” is in the Trash of a disk that isn’t connected.") }
+        switch Self.look(at: trashURL) {
+        case .missing:
+            return .gone
+        case let .file(found, size):
+            guard let stamp, stamp.modified == found.modified, stamp.number == found.number || item.size == size else {
+                return isGone ? .gone : .left("“\(item.name)” has changed since it was moved to the Trash.")
+            }
+            // Unlike FileManager, this never deletes a folder with everything in it.
+            if unlink(trashURL.path) == 0 { return .deleted }
+            return errno == ENOENT ? .gone : .left("“\(item.name)”: \(String(cString: strerror(errno))).")
+        case .unknown:
+            return .left("“\(item.name)” couldn’t be read.")
+        }
     }
 }
 

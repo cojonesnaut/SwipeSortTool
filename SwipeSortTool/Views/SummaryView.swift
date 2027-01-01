@@ -40,7 +40,7 @@ struct SummaryView: View {
                 }
                 .frame(maxWidth: 820)
 
-                if !session.trashed.isEmpty {
+                if session.canPutBack {
                     Label("Files in the Trash can be put back until the Trash is emptied — from the Trash panel, or with Put Back in Finder.",
                           systemImage: "arrow.uturn.backward.circle")
                         .font(.callout)
@@ -61,7 +61,7 @@ struct SummaryView: View {
 
                 GlassEffectContainer(spacing: 12) {
                     HStack(spacing: 12) {
-                        if !session.trashed.isEmpty {
+                        if session.canPutBack {
                             Button {
                                 session.showTrashPanel = true
                             } label: {

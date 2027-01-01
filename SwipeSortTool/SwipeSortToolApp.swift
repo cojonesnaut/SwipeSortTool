@@ -51,7 +51,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct SortCommands: Commands {
     let session: SortSession
 
-    /// Runs what a key without ⌘ does, unless that key was meant for a name. The name takes such
+    /// Runs what a key does that also edits text, unless it was meant for a name. The name takes such
     /// keys once it is open, but one pressed just before that must not decide about the file.
     private func act(_ action: () -> Void) {
         let isKey = NSApp.currentEvent?.type == .keyDown
@@ -75,6 +75,10 @@ struct SortCommands: Commands {
             Button("Find Duplicates…") { session.findDuplicates() }
                 .keyboardShortcut("d", modifiers: [.command, .shift])
             Button("Clean Up Empty Folders…") { session.chooseFoldersToCleanUp() }
+            // Only the files listed in the Trash panel, unlike in Finder.
+            Button("Empty Trash…") { act { session.requestEmptyTrash() } }
+                .keyboardShortcut(.delete, modifiers: [.command, .shift])
+            Divider()
             Button("Try Demo Files") { session.startDemo() }
             Button("Find Duplicates in Demo Files") { session.startDemo(for: .duplicates) }
             Divider()

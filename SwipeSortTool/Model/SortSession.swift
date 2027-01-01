@@ -93,6 +93,13 @@ final class SortSession {
         let nothingLeft: Bool
     }
 
+    /// Asks before deleting the files listed in the Trash panel for good.
+    struct EmptyTrashOffer {
+        let files: [TrashedFile]
+        let isDemo: Bool
+        var bytes: Int64 { files.reduce(0) { $0 + $1.item.size } }
+    }
+
     enum RestoreError: LocalizedError {
         case missing(String)
         case missingDisk(String)
@@ -127,6 +134,8 @@ final class SortSession {
     /// Every file moved to the Trash that is still there, from earlier sessions too. Demo files
     /// aren't included.
     private(set) var inTrash: [TrashedFile] = []
+    /// Files of this session deleted from the Trash for good.
+    private var deleted: Set<UUID> = []
     private(set) var skipped: [SortItem] = []
     private(set) var moved: [MovedFile] = []
     private(set) var history: [HistoryEntry] = []
@@ -171,6 +180,7 @@ final class SortSession {
     var showSettings = false
     var errorMessage: String?
     var showAllOffer: ShowAllOffer?
+    var emptyTrashOffer: EmptyTrashOffer?
     var emptyFolders: EmptyFolderSearch?
     private(set) var isTrashingFolders = false
     /// Set to list the files like the current one as soon as no card is moving.
@@ -205,7 +215,9 @@ final class SortSession {
     var keptBytes: Int64 { kept.reduce(0) { $0 + $1.size } }
     var trashedBytes: Int64 { trashed.reduce(0) { $0 + $1.item.size } }
     /// What the Trash panel lists. Beside the demo files it's only those, so no real file is among them.
-    var trashList: [TrashedFile] { isDemo ? trashed : inTrash }
+    var trashList: [TrashedFile] { isDemo ? trashed.filter { !deleted.contains($0.id) } : inTrash }
+    /// Whether files of this session are still in the Trash.
+    var canPutBack: Bool { trashed.contains { !deleted.contains($0.id) } }
     var movedBytes: Int64 { moved.reduce(0) { $0 + $1.item.size } }
     var skippedBytes: Int64 { skipped.reduce(0) { $0 + $1.size } }
     /// Files set aside plus any not reached when the session was finished early.
@@ -397,6 +409,7 @@ final class SortSession {
         position = 0
         kept = []
         trashed = []
+        deleted = []
         skipped = []
         moved = []
         history = []
@@ -426,8 +439,8 @@ final class SortSession {
     /// Whether the keys and buttons act on the current card. They don't while something else is
     /// in front, where the same keys may be typing a name or moving through a list.
     private var takesRequests: Bool {
-        phase == .sorting && current != nil && !showSettings && errorMessage == nil && showAllOffer == nil && emptyFolders == nil
-            && similarFiles == nil && NSApp.modalWindow == nil
+        phase == .sorting && current != nil && !showSettings && errorMessage == nil && showAllOffer == nil && emptyTrashOffer == nil
+            && emptyFolders == nil && similarFiles == nil && NSApp.modalWindow == nil
     }
 
     /// Asks the card stack to animate the current card away, then record the decision.
@@ -528,7 +541,7 @@ final class SortSession {
             case .move:
                 break
             }
-            position = max(position - 1, 0)
+            goBack(to: item.id)
 
         case let .moved(file):
             do {
@@ -542,7 +555,7 @@ final class SortSession {
             }
             moved.removeAll { $0.id == file.id }
             forgetSorted([file.id])
-            position = max(position - 1, 0)
+            goBack(to: file.id)
 
         case let .renamed(old, new):
             do {
@@ -577,7 +590,21 @@ final class SortSession {
         history.removeLast()
         liveItemID = nil
         phase = .sorting
+        leaveOutDeleted()
         return true
+    }
+
+    /// Goes back to a file decided about. It is the one before, unless that was deleted since.
+    private func goBack(to id: UUID) {
+        position = queue.lastIndex { $0.id == id } ?? max(position - 1, 0)
+    }
+
+    /// Takes files deleted for good out of what comes next, after Undo went back past them.
+    private func leaveOutDeleted() {
+        guard !deleted.isEmpty else { return }
+        queue = queue[..<position] + queue[position...].filter { !deleted.contains($0.id) }
+        skipped.removeAll { deleted.contains($0.id) }
+        if current == nil && skipped.isEmpty { phase = .summary }
     }
 
     /// Starts another pass over the files that were set aside.
@@ -766,6 +793,7 @@ final class SortSession {
         position = several.position + stuck.count
         liveItemID = nil
         phase = .sorting
+        leaveOutDeleted()
         report(problems, "not put back")
         return stuck.isEmpty
     }
@@ -1401,6 +1429,54 @@ final class SortSession {
         guard !sizes.isEmpty else { return }
         TrashLog.remove(Array(sizes.keys))
         freedInAll.takeBack(Array(sizes.values))
+    }
+
+    /// Asks before deleting the listed files for good. Anything else in the Trash isn't touched.
+    func requestEmptyTrash() {
+        let files = trashList
+        guard !files.isEmpty, !isMovingFile, !showSettings, errorMessage == nil, showAllOffer == nil, emptyTrashOffer == nil,
+              emptyFolders == nil, similarFiles == nil, NSApp.modalWindow == nil, finishRename() else {
+            NSSound.beep()
+            return
+        }
+        emptyTrashOffer = EmptyTrashOffer(files: files, isDemo: isDemo)
+    }
+
+    /// Deletes the files asked about. Those that can't be deleted stay listed.
+    func emptyTrash(_ offer: EmptyTrashOffer) async {
+        guard !isMovingFile, offer.isDemo == isDemo else { return }
+        let files = offer.files
+        let outcomes = (try? await runFileMove("Deleting \(Self.files(files.count))…") { files.map { $0.delete() } }) ?? []
+        var ids = Set<UUID>()
+        var problems: [String] = []
+        for (file, outcome) in zip(files, outcomes) {
+            switch outcome {
+            case .deleted, .gone: ids.insert(file.id)
+            case .left(let reason): problems.append(reason)
+            }
+        }
+        deleted.formUnion(trashed.map(\.id).filter(ids.contains))
+        forgetDeletedInHistory()
+        if !offer.isDemo {
+            inTrash.removeAll { ids.contains($0.id) }
+            TrashLog.remove(Array(ids))
+        }
+        report(problems, "not deleted")
+    }
+
+    /// Nothing about a deleted file can be undone, so Undo goes on with the decision before.
+    private func forgetDeletedInHistory() {
+        history = history.compactMap { entry in
+            switch entry {
+            case let .decision(item, _, _), let .renamed(_, item):
+                return deleted.contains(item.id) ? nil : entry
+            case .several(var several):
+                several.files.removeAll { deleted.contains($0.item.id) }
+                return several.files.isEmpty ? nil : .several(several)
+            case .moved, .cleanedFolders, .beganReview:
+                return entry
+            }
+        }
     }
 
     /// Brings a file back from the Trash from the Trash panel. It then counts as kept.

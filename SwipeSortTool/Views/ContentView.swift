@@ -65,6 +65,24 @@ struct ContentView: View {
                  ? "You’ve already sorted the \(files) here. Anything added later shows up when you open it again.\(filtered)"
                  : "The \(files) you sorted earlier will come up again too. The files themselves don’t change.")
         }
+        .alert(
+            session.emptyTrashOffer.map(emptyTrashTitle) ?? "",
+            isPresented: Binding(
+                get: { session.emptyTrashOffer != nil },
+                set: { if !$0 { session.emptyTrashOffer = nil } }
+            ),
+            presenting: session.emptyTrashOffer
+        ) { offer in
+            Button("Delete", role: .destructive) { Task { await session.emptyTrash(offer) } }
+            Button("Cancel", role: .cancel) {}
+        } message: { offer in
+            Text((offer.files.count == 1 ? "This is the file listed in the Trash panel" : "These are the files listed in the Trash panel")
+                 + ", \(Formatting.bytes(offer.bytes)). You can’t undo this. Anything else in your Mac’s Trash stays there.")
+        }
+    }
+
+    private func emptyTrashTitle(_ offer: SortSession.EmptyTrashOffer) -> String {
+        offer.files.count == 1 ? "Delete “\(offer.files[0].item.name)” for good?" : "Delete \(offer.files.count.formatted()) files for good?"
     }
 
     private func showAllTitle(_ offer: SortSession.ShowAllOffer) -> String {

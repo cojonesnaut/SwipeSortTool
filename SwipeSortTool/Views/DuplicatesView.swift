@@ -305,7 +305,7 @@ private struct NoDuplicatesView: View {
 
             GlassEffectContainer(spacing: 12) {
                 HStack(spacing: 12) {
-                    if !session.trashed.isEmpty {
+                    if session.canPutBack {
                         Button {
                             session.showTrashPanel = true
                         } label: {

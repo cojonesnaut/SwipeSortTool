@@ -43,11 +43,22 @@ struct TrashPanel: View {
                 }
             }
 
-            Button {
-                session.openTrash()
-            } label: {
-                Label("Open Trash in Finder", systemImage: "arrow.up.forward.app")
-                    .frame(maxWidth: .infinity)
+            VStack(spacing: 8) {
+                if !files.isEmpty {
+                    Button(role: .destructive) {
+                        session.requestEmptyTrash()
+                    } label: {
+                        Label("Empty Trash", systemImage: "xmark.bin")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .help("Delete the files listed here for good (⇧⌘⌫)")
+                }
+                Button {
+                    session.openTrash()
+                } label: {
+                    Label("Open Trash in Finder", systemImage: "arrow.up.forward.app")
+                        .frame(maxWidth: .infinity)
+                }
             }
             .buttonStyle(.glass)
             .controlSize(.large)
