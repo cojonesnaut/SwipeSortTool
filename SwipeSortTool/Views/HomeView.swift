@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// The start screen. It never scrolls: it takes the roomiest layout the window has height for.
+/// The start screen. It doesn't scroll: it takes the roomiest layout the window has height for.
 struct HomeView: View {
     @Environment(SortSession.self) private var session
     @State private var isDropTargeted = false
@@ -8,15 +8,15 @@ struct HomeView: View {
     @State private var columnWidth: CGFloat = 584
 
     var body: some View {
-        ViewThatFits(in: .vertical) {
-            page(.roomy)
-            page(.medium)
-            page(.small)
-            page(.compact)
-            // Only for a window too small even for that, which its minimum size rules out.
-            ScrollView { page(.compact) }
+        GeometryReader { window in
+            let isNarrow = window.size.width < HomeLayout.fullWidth
+            // Picked by adding up heights. Building each layout to see which fits would hold up
+            // every frame while the window or the Trash panel moves.
+            let layout = HomeLayout.roomiest(in: window.size.height, isNarrow: isNarrow,
+                                             recents: session.recentFolders.count, showsTotal: session.freedInAll.bytes > 0)
+            page(layout, isNarrow: isNarrow)
+                .frame(width: window.size.width, height: window.size.height)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(.rect)
         // The backdrop shows through the toolbar, as nothing scrolls under it.
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
@@ -28,7 +28,7 @@ struct HomeView: View {
         } isTargeted: { isDropTargeted = $0 }
     }
 
-    private func page(_ layout: HomeLayout) -> some View {
+    private func page(_ layout: HomeLayout, isNarrow: Bool) -> some View {
         // The parts keep their height, so only the gaps stretch.
         VStack(spacing: 0) {
             header(layout).fixedSize(horizontal: false, vertical: true)
@@ -37,7 +37,7 @@ struct HomeView: View {
             gap(layout)
             dropZone(layout).fixedSize(horizontal: false, vertical: true)
             gap(layout)
-            quickPlaces.fixedSize(horizontal: false, vertical: true)
+            quickPlaces(isNarrow: isNarrow).fixedSize(horizontal: false, vertical: true)
             gap(layout)
             if !session.recentFolders.isEmpty {
                 recents(layout).fixedSize(horizontal: false, vertical: true)
@@ -49,7 +49,9 @@ struct HomeView: View {
             gap(layout)
             privacyNote.fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.horizontal, 40)
+        // A set width, so nothing in it is laid out again when only the place around it changes.
+        .frame(width: isNarrow ? nil : columnWidth)
+        .padding(.horizontal, isNarrow ? 40 : 0)
         .padding(.vertical, layout.margin)
         .frame(maxWidth: .infinity)
     }
@@ -148,15 +150,16 @@ struct HomeView: View {
         .animation(.spring(duration: 0.3), value: isDropTargeted)
     }
 
-    private var quickPlaces: some View {
+    private func quickPlaces(isNarrow: Bool) -> some View {
         VStack(spacing: 10) {
             Text("Quick start · Control-click to find duplicates instead")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.secondary)
             // Beside the Trash panel in a small window there is room for the names only.
-            ViewThatFits(in: .horizontal) {
-                placeButtons.labelStyle(.titleAndIcon)
+            if isNarrow {
                 placeButtons.labelStyle(.titleOnly)
+            } else {
+                placeButtons.labelStyle(.titleAndIcon)
             }
         }
     }
@@ -179,6 +182,8 @@ struct HomeView: View {
                     }
                 }
             }
+            // At its own width, never squeezed into the column that takes its width from it.
+            .fixedSize()
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { columnWidth = $0 }
         }
     }
@@ -269,14 +274,40 @@ private struct HomeLayout {
     var areKeysLow = false
     let keyPadding: CGFloat
 
+    /// The height of everything but the recent folders and the total, in a wide window.
+    let baseHeight: CGFloat
+    /// What a narrow window adds, where the texts take another line.
+    let narrowHeight: CGFloat
+    /// The recent folders' box and its gap, without the rows.
+    let recentsHeight: CGFloat
+    let recentRowHeight: CGFloat
+    let totalHeight: CGFloat
+
+    /// Narrower than this, the Quick start buttons have no room for their icons.
+    static let fullWidth: CGFloat = 666
+
+    static func roomiest(in height: CGFloat, isNarrow: Bool, recents: Int, showsTotal: Bool) -> HomeLayout {
+        [roomy, medium, small].first { $0.height(isNarrow: isNarrow, recents: recents, showsTotal: showsTotal) <= height } ?? compact
+    }
+
+    func height(isNarrow: Bool, recents: Int, showsTotal: Bool) -> CGFloat {
+        let rows = (recents + recentColumns - 1) / recentColumns
+        return baseHeight + (isNarrow ? narrowHeight : 0) + (showsTotal ? totalHeight : 0)
+            + (rows > 0 ? recentsHeight + CGFloat(rows) * recentRowHeight : 0)
+    }
+
     static let roomy = HomeLayout(margin: 30, gap: 34, glyphScale: 1, titleSize: 40, introFont: .title3, dropZonePadding: 26,
-                                  cornerRadius: 26, recentColumns: 1, recentsPadding: 14, recentRowPadding: 7, keyPadding: 16)
+                                  cornerRadius: 26, recentColumns: 1, recentsPadding: 14, recentRowPadding: 7, keyPadding: 16,
+                                  baseHeight: 985, narrowHeight: 14, recentsHeight: 82, recentRowHeight: 44, totalHeight: 28)
     static let medium = HomeLayout(margin: 20, gap: 22, glyphScale: 0.72, titleSize: 36, introFont: .title3, dropZonePadding: 18,
-                                   cornerRadius: 24, recentsPadding: 12, recentRowPadding: 6, keyPadding: 12)
+                                   cornerRadius: 24, recentsPadding: 12, recentRowPadding: 6, keyPadding: 12,
+                                   baseHeight: 806, narrowHeight: 18, recentsHeight: 66, recentRowHeight: 42, totalHeight: 24)
     static let small = HomeLayout(margin: 14, gap: 16, glyphScale: 0.5, titleSize: 30, introFont: .body, isDropZoneOneLine: true, dropZonePadding: 16,
-                                  cornerRadius: 22, recentsPadding: 10, recentRowPadding: 5, areKeysLow: true, keyPadding: 11)
-    static let compact = HomeLayout(margin: 10, gap: 11, glyphScale: 0.46, titleSize: 25, introFont: .callout, isHeaderBeside: true, isDropZoneOneLine: true,
-                                    dropZonePadding: 10, cornerRadius: 20, recentsPadding: 8, recentRowPadding: 3, areKeysLow: true, keyPadding: 8)
+                                  cornerRadius: 22, recentsPadding: 10, recentRowPadding: 5, areKeysLow: true, keyPadding: 11,
+                                  baseHeight: 600, narrowHeight: 22, recentsHeight: 56, recentRowHeight: 40, totalHeight: 22)
+    static let compact = HomeLayout(margin: 8, gap: 10, glyphScale: 0.46, titleSize: 25, introFont: .callout, isHeaderBeside: true, isDropZoneOneLine: true,
+                                    dropZonePadding: 10, cornerRadius: 20, recentsPadding: 8, recentRowPadding: 3, areKeysLow: true, keyPadding: 8,
+                                    baseHeight: 443, narrowHeight: 24, recentsHeight: 46, recentRowHeight: 36, totalHeight: 1)
 }
 
 private struct Place: Identifiable {

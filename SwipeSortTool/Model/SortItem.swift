@@ -165,6 +165,7 @@ enum SettingsKey {
     static let includeSubfolders = "includeSubfolders"
     static let fileFilter = "fileFilter"
     static let minimumAge = "minimumAge"
+    static let trashPanelWidth = "trashPanelWidth"
     static let duplicateMinimumSize = "duplicateMinimumSize"
     static let trackpadSwipeFingers = "trackpadSwipeFingers"
     static let mouseSwipeFingers = "mouseSwipeFingers"

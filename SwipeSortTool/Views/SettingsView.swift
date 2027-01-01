@@ -29,7 +29,11 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     private var updater = Updater.shared
     @State private var tab: Tab = .general
-    @State private var contentHeight: CGFloat = 0
+    /// The sections opened so far. Building all of them would hold up the sheet.
+    @State private var opened: Set<Tab> = [.general]
+    /// The height of the tallest section. It starts at About's, which isn't built at first.
+    @State private var contentHeight = Self.tallest
+    private static var tallest: CGFloat = 780
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -50,7 +54,11 @@ struct SettingsView: View {
 
             ScrollView {
                 content
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                        guard height > contentHeight else { return }
+                        contentHeight = height
+                        Self.tallest = height
+                    }
             }
             .scrollBounceBehavior(.basedOnSize)
             .frame(height: contentHeight > 0 ? min(contentHeight, max(availableHeight - 210, 240)) : nil)
@@ -66,14 +74,15 @@ struct SettingsView: View {
         .frame(width: 480)
     }
 
-    /// Every section is laid out, but only the chosen one shows: the sheet takes the height of
+    /// The sections opened so far, with only the chosen one showing. The sheet keeps the height of
     /// the tallest, so it doesn't resize and the section buttons don't jump when you switch.
     private var content: some View {
         ZStack(alignment: .top) {
             section(.general) { generalForm }
-            section(.gestures) { gesturesForm }
-            section(.about) { aboutForm }
+            if opened.contains(.gestures) { section(.gestures) { gesturesForm } }
+            if opened.contains(.about) { section(.about) { aboutForm } }
         }
+        .onChange(of: tab) { opened.insert(tab) }
     }
 
     private func section(_ which: Tab, @ViewBuilder _ form: () -> some View) -> some View {

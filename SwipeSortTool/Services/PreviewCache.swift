@@ -53,7 +53,8 @@ final class PreviewCache {
         let kind = item.kind
         let key = Self.key(item, size)
         if let hit = images.object(forKey: key as NSString) { return hit }
-        if let running = inflight[key] { return await running.value }
+        // One that found nothing may have looked just as the file went to the Trash.
+        if let running = inflight[key], let image = await running.value { return image }
 
         let pixels: CGFloat = switch size {
         case .card: kind == .image || kind == .animatedImage ? Self.cardPixels : 1600
@@ -77,7 +78,8 @@ final class PreviewCache {
                 Task { _ = await backdrop(for: item, from: result) }
             }
         }
-        return result
+        // The plain icon isn't kept, so the real picture is looked for again next time.
+        return result ?? NSWorkspace.shared.icon(forFile: url.path)
     }
 
     /// A small, already blurred copy of a card image to fill the space around a photo.
@@ -166,6 +168,15 @@ final class PreviewCache {
         }.value
     }
 
+    /// A blurred picture with stronger colors, for behind the window.
+    nonisolated static func vivid(_ image: CGImage) async -> CGImage? {
+        await Task.detached(priority: .utility) {
+            let input = CIImage(cgImage: image)
+            let output = input.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 1.4])
+            return blurContext.createCGImage(output, from: input.extent)
+        }.value
+    }
+
     nonisolated private static func quickLook(_ url: URL, maxPixel: CGFloat) async -> NSImage? {
         let side = maxPixel / 2
         let request = QLThumbnailGenerator.Request(
@@ -174,10 +185,10 @@ final class PreviewCache {
             scale: 2,
             representationTypes: .all
         )
-        if let representation = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request) {
-            return representation.nsImage
-        }
-        return NSWorkspace.shared.icon(forFile: url.path)
+        // For a file that has just gone, Quick Look gives the icon of its type.
+        guard let representation = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request),
+              representation.type != .icon || FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return representation.nsImage
     }
 }
 

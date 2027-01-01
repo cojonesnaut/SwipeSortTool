@@ -4,11 +4,10 @@ import SwiftUI
 /// key, and the highlighted one also takes it with a swipe down.
 struct FolderBar: View {
     @Environment(SortSession.self) private var session
-    @State private var showsStatus = false
 
     var body: some View {
         Group {
-            if showsStatus {
+            if session.isBusy {
                 HStack(spacing: 10) {
                     ProgressView().controlSize(.small)
                     Text(session.fileMoveStatus)
@@ -28,13 +27,6 @@ struct FolderBar: View {
             }
         }
         .frame(height: 36)
-        // Most moves are over at once; only one that copies to another disk is worth showing.
-        .task(id: session.isMovingFile) {
-            showsStatus = false
-            guard session.isMovingFile else { return }
-            try? await Task.sleep(for: .seconds(0.4))
-            if !Task.isCancelled { showsStatus = true }
-        }
     }
 
     private var row: some View {

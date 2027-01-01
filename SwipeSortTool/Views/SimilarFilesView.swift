@@ -39,7 +39,7 @@ struct SimilarFilesView: View {
 
             Divider()
 
-            if session.isMovingFile {
+            if session.isBusy {
                 HStack(spacing: 10) {
                     ProgressView().controlSize(.small)
                     Text(session.fileMoveStatus)
@@ -54,8 +54,8 @@ struct SimilarFilesView: View {
         }
         .padding(22)
         .frame(width: 580)
-        .disabled(session.isMovingFile)
-        .interactiveDismissDisabled(session.isMovingFile)
+        .disabled(session.isBusy)
+        .interactiveDismissDisabled(session.isBusy)
     }
 
     private func list(_ items: [SortItem]) -> some View {

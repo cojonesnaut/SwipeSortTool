@@ -1,7 +1,10 @@
 import SwiftUI
 
-/// Inspector listing every file moved to the Trash in this session, with Put Back.
+/// The panel on the right listing every file moved to the Trash in this session, with Put Back.
 struct TrashPanel: View {
+    static let usualWidth: CGFloat = 310
+    static let widths: ClosedRange<CGFloat> = 270...420
+
     @Environment(SortSession.self) private var session
 
     var body: some View {
@@ -14,17 +17,20 @@ struct TrashPanel: View {
                 )
                 .frame(maxHeight: .infinity)
             } else {
-                List {
-                    Section {
+                Text("\(session.trashed.count) \(session.trashed.count == 1 ? "file" : "files") · \(Formatting.bytes(session.trashedBytes))")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                ScrollView {
+                    LazyVStack(spacing: 0) {
                         ForEach(session.trashed.reversed()) { file in
                             TrashRow(file: file)
                         }
-                    } header: {
-                        Text("\(session.trashed.count) \(session.trashed.count == 1 ? "file" : "files") · \(Formatting.bytes(session.trashedBytes))")
                     }
+                    .padding(.horizontal, 16)
                 }
-                .listStyle(.inset)
-                .scrollContentBackground(.hidden)
             }
 
             Button {
@@ -37,7 +43,14 @@ struct TrashPanel: View {
             .controlSize(.large)
             .padding(14)
         }
-        .navigationTitle("Session Trash")
+        .background {
+            Rectangle()
+                .fill(.regularMaterial)
+                .overlay(alignment: .leading) { Rectangle().fill(.separator).frame(width: 1) }
+                .ignoresSafeArea()
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Session Trash")
     }
 }
 
@@ -81,11 +94,18 @@ private struct TrashRow: View {
                 Image(systemName: "arrow.uturn.backward.circle.fill")
                     .font(.title2)
                     .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(.secondary)
+                    .contentShape(.circle)
             }
-            .buttonStyle(.borderless)
+            // A borderless button is a system control, and making one for each file
+            // holds up the panel.
+            .buttonStyle(.plain)
             .help("Put back")
+            .accessibilityLabel("Put back \(file.item.name)")
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 6)
+        .overlay(alignment: .bottom) { Divider().opacity(0.6) }
+        .contentShape(.rect)
         .contextMenu {
             Button("Put Back") { session.restore(file) }
             Button("Show in Trash") { session.reveal(file) }

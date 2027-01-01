@@ -2,32 +2,19 @@ import SwiftUI
 
 struct ContentView: View {
     @Environment(SortSession.self) private var session
-    @State private var windowHeight: CGFloat = 860
+    @State private var window = WindowSize()
 
     var body: some View {
         @Bindable var session = session
 
-        ZStack {
-            BackdropView()
-
-            Group {
-                switch session.phase {
-                case .home: HomeView()
-                case .scanning: ScanningView()
-                case .sorting: SortingView()
-                case .summary: SummaryView()
-                case .duplicates: DuplicatesView()
-                }
-            }
-            .transition(.blurReplace)
-            .animation(.smooth(duration: 0.35), value: session.phase)
-        }
+        WindowContent()
+        .background { BackdropView() }
         .navigationTitle(session.phase == .home ? "SwipeSortTool" : session.sourceName)
         .navigationSubtitle(subtitle)
         .toolbar { toolbar }
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { windowHeight = $0 }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { window.height = $0 }
         .sheet(isPresented: $session.showSettings) {
-            SettingsView(availableHeight: windowHeight)
+            SettingsView(availableHeight: window.height)
         }
         .sheet(isPresented: Binding(
             get: { session.emptyFolders != nil },
@@ -40,10 +27,6 @@ struct ContentView: View {
             set: { if !$0 { session.closeSimilar() } }
         )) {
             if let groups = session.similarFiles { SimilarFilesView(groups: groups) }
-        }
-        .inspector(isPresented: $session.showTrashPanel) {
-            TrashPanel()
-                .inspectorColumnWidth(min: 270, ideal: 310, max: 420)
         }
         .alert(
             "Something went wrong",
@@ -113,7 +96,7 @@ struct ContentView: View {
                 } label: {
                     Label("Start Over", systemImage: "chevron.backward")
                 }
-                .disabled(session.isMovingFile)
+                .disabled(session.isBusy)
                 .help("Back to the start screen")
             }
         }
@@ -132,7 +115,7 @@ struct ContentView: View {
             } label: {
                 Label("Open Folder", systemImage: "folder.badge.plus")
             }
-            .disabled(session.isMovingFile)
+            .disabled(session.isBusy)
             .help("Choose a folder to sort (⌘O)")
 
             Button {
@@ -140,7 +123,7 @@ struct ContentView: View {
             } label: {
                 Label("Find Duplicates", systemImage: "doc.on.doc")
             }
-            .disabled(session.isMovingFile)
+            .disabled(session.isBusy)
             .help("Find files with identical contents (⇧⌘D)")
         }
 
@@ -168,11 +151,96 @@ struct ContentView: View {
     }
 }
 
+/// The page for the current phase, with the Trash panel beside it when that is open.
+private struct WindowContent: View {
+    @Environment(SortSession.self) private var session
+    @AppStorage(SettingsKey.trashPanelWidth) private var savedWidth = Double(TrashPanel.usualWidth)
+    /// The panel's width while its edge is dragged. It is saved when the drag ends.
+    @State private var draggedWidth: CGFloat?
+    @State private var widthBeforeDrag: CGFloat?
+
+    /// What the pages need to show everything beside the panel.
+    private static let pageWidth: CGFloat = 550
+
+    var body: some View {
+        // The reader takes whatever size it is given, so the window doesn't ask the whole page for
+        // its smallest size on every frame it moves.
+        GeometryReader { window in
+            let panelWidth = width(draggedWidth ?? savedWidth, in: window.size.width)
+
+            ZStack(alignment: .trailing) {
+                Group {
+                    switch session.phase {
+                    case .home: HomeView()
+                    case .scanning: ScanningView()
+                    case .sorting: SortingView()
+                    case .summary: SummaryView()
+                    case .duplicates: DuplicatesView()
+                    }
+                }
+                .transition(.blurReplace)
+                .animation(.smooth(duration: 0.35), value: session.phase)
+                .frame(width: max(window.size.width - (session.showTrashPanel ? panelWidth : 0), 0), height: window.size.height)
+                .frame(width: window.size.width, alignment: .leading)
+
+                // Slid in by hand: an inspector lays out the whole window again on every frame.
+                if session.showTrashPanel {
+                    TrashPanel()
+                        .frame(width: panelWidth)
+                        .overlay(alignment: .leading) { edge(panelWidth, in: window.size.width) }
+                        .transition(.move(edge: .trailing))
+                }
+            }
+            .animation(.smooth(duration: 0.3), value: session.showTrashPanel)
+        }
+    }
+
+    /// The panel's left edge, which resizes it.
+    private func edge(_ panelWidth: CGFloat, in window: CGFloat) -> some View {
+        Color.clear
+            .frame(width: 10)
+            .contentShape(.rect)
+            .ignoresSafeArea()
+            .pointerStyle(.columnResize)
+            .gesture(
+                // Measured in the window, as the edge moves along with the pointer.
+                DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                    .onChanged { drag in
+                        let start = widthBeforeDrag ?? panelWidth
+                        widthBeforeDrag = start
+                        draggedWidth = width(start - drag.translation.width, in: window)
+                    }
+                    .onEnded { _ in
+                        if let draggedWidth { savedWidth = draggedWidth }
+                        draggedWidth = nil
+                        widthBeforeDrag = nil
+                    }
+            )
+            .offset(x: -5)
+            .accessibilityElement()
+            .accessibilityLabel("Trash panel width")
+            .accessibilityValue("\(Int(panelWidth)) points")
+            .accessibilityAdjustableAction { direction in
+                savedWidth = width(panelWidth + (direction == .increment ? 20 : -20), in: window)
+            }
+    }
+
+    private func width(_ wanted: CGFloat, in window: CGFloat) -> CGFloat {
+        let limits = TrashPanel.widths
+        return min(max(wanted, limits.lowerBound), max(min(limits.upperBound, window - Self.pageWidth), limits.lowerBound))
+    }
+}
+
+/// The window's height, for when Settings opens. Nothing is redrawn when it changes.
+private final class WindowSize {
+    var height: CGFloat = 860
+}
+
 /// Colorful, softly blurred background that gives the glass something to refract.
 struct BackdropView: View {
     @Environment(SortSession.self) private var session
     @Environment(\.colorScheme) private var colorScheme
-    @State private var artwork: NSImage?
+    @State private var artwork: CGImage?
 
     var body: some View {
         ZStack {
@@ -187,38 +255,25 @@ struct BackdropView: View {
                 colors: colorScheme == .dark ? Self.darkColors : Self.lightColors
             )
 
-            if let artwork, session.phase == .sorting {
-                Color.clear
-                    .overlay {
-                        // Already blurred by PreviewCache, so nothing is blurred live.
-                        Image(nsImage: artwork)
-                            .resizable()
-                            .interpolation(.medium)
-                            .scaledToFill()
-                            .saturation(1.4)
-                    }
-                    .clipped()
-                    .opacity(colorScheme == .dark ? 0.55 : 0.4)
-                    .transition(.opacity)
-            }
+            ArtworkLayer(image: session.phase == .sorting ? artwork : nil)
+                .opacity(colorScheme == .dark ? 0.55 : 0.4)
         }
         .ignoresSafeArea()
         .allowsHitTesting(false)
-        .animation(.easeInOut(duration: 0.3), value: artwork)
         .task(id: session.current?.id) {
             guard let item = session.current else {
                 artwork = nil
                 return
             }
-            if let blurred = PreviewCache.shared.cachedBackdrop(item) {
-                artwork = blurred
-                return
+            var blurred = PreviewCache.shared.cachedBackdrop(item)
+            if blurred == nil, let thumbnail = await PreviewCache.shared.image(for: item, size: .thumbnail) {
+                blurred = await PreviewCache.shared.backdrop(for: item, from: thumbnail)
             }
-            guard let thumbnail = await PreviewCache.shared.image(for: item, size: .thumbnail) else {
-                artwork = nil
-                return
+            var vivid: CGImage?
+            if let image = blurred?.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                vivid = await PreviewCache.vivid(image)
             }
-            artwork = await PreviewCache.shared.backdrop(for: item, from: thumbnail)
+            if !Task.isCancelled { artwork = vivid }
         }
     }
 
@@ -233,6 +288,34 @@ struct BackdropView: View {
         Color(red: 0.96, green: 0.84, blue: 0.95), Color(red: 0.88, green: 0.90, blue: 1.00), Color(red: 0.80, green: 0.96, blue: 0.90),
         Color(red: 1.00, green: 0.90, blue: 0.86), Color(red: 0.92, green: 0.88, blue: 1.00), Color(red: 0.84, green: 0.92, blue: 1.00),
     ]
+}
+
+/// The blurred picture over the window's colors. It fades from one file to the next in the window
+/// server. As a SwiftUI image, every step of the fade would be drawn by the main thread.
+private struct ArtworkLayer: NSViewRepresentable {
+    let image: CGImage?
+
+    final class Coordinator { var shown: CGImage? }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        view.wantsLayer = true
+        view.layer?.contentsGravity = .resizeAspectFill
+        view.layer?.masksToBounds = true
+        return view
+    }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        guard let layer = view.layer, context.coordinator.shown !== image else { return }
+        context.coordinator.shown = image
+        let fade = CATransition()
+        fade.type = .fade
+        fade.duration = 0.3
+        layer.add(fade, forKey: "fade")
+        layer.contents = image
+    }
 }
 
 extension Decision {

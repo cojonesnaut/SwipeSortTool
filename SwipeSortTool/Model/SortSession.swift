@@ -143,7 +143,10 @@ final class SortSession {
     private(set) var pinnedFolders: [URL] = []
     private var lastMoveFolder: URL?
     /// The move under way. Going to another disk copies the file, which can take a while.
-    private(set) var fileMove: Task<Void, Error>?
+    @ObservationIgnored private(set) var fileMove: Task<Void, Error>?
+    /// Whether that move has taken long enough to show. Most are over at once, and the buttons
+    /// would only flicker.
+    private(set) var isBusy = false
     /// What that move is doing, to show when it takes long.
     private(set) var fileMoveStatus = ""
 
@@ -209,7 +212,7 @@ final class SortSession {
     var leftForLater: [SortItem] { skipped + Array(queue.dropFirst(position)) }
     var leftForLaterBytes: Int64 { leftForLater.reduce(0) { $0 + $1.size } }
     var isMovingFile: Bool { fileMove != nil }
-    var canUndo: Bool { (phase == .sorting || phase == .summary) && !history.isEmpty && !isMovingFile && !isRenaming }
+    var canUndo: Bool { (phase == .sorting || phase == .summary) && !history.isEmpty && !isMovingFile && !isBusy && !isRenaming }
     var canReviewSkipped: Bool { phase == .sorting && current == nil && !skipped.isEmpty }
     var isCurrentLive: Bool { current.map { $0.id == liveItemID } ?? false }
 
@@ -433,34 +436,43 @@ final class SortSession {
         swipeRequest = SwipeRequest(decision: decision)
     }
 
-    /// Records a decision for the current file and goes on to the next one.
-    /// Moving to a folder goes through `moveCurrent(to:)` instead.
+    /// Keeps the current file or sets it aside, and goes on to the next one. Files that move go
+    /// through `trashCurrent()` and `moveCurrent(to:)` instead.
     @discardableResult
     func decide(_ decision: Decision) -> Bool {
         guard phase == .sorting, !isMovingFile, let item = current else { return false }
-        var trashURL: URL?
-
         switch decision {
-        case .keep:
-            kept.append(item)
-        case .skip:
-            skipped.append(item)
-        case .delete:
-            do {
-                var resulting: NSURL?
-                try FileManager.default.trashItem(at: item.url, resultingItemURL: &resulting)
-                trashURL = resulting as URL?
-                addTrashed([(item, trashURL)])
-            } catch {
-                errorMessage = "“\(item.name)” couldn’t be moved to the Trash. \(error.localizedDescription)"
-                return false
-            }
-        case .move:
+        case .keep: kept.append(item)
+        case .skip: skipped.append(item)
+        case .delete, .move: return false
+        }
+        advance(recording: .decision(item, decision, trashURL: nil))
+        return true
+    }
+
+    /// Moves the current file to the Trash and goes on to the next one.
+    func trashCurrent() async -> Bool {
+        guard phase == .sorting, !isMovingFile, let item = current else { return false }
+        do {
+            let trashURL = try await runFileMove("Moving “\(item.name)” to the Trash…") { try Self.trash(item) }
+            addTrashed([(item, trashURL)])
+            advance(recording: .decision(item, .delete, trashURL: trashURL))
+            return true
+        } catch {
+            errorMessage = error.localizedDescription
             return false
         }
+    }
 
-        advance(recording: .decision(item, decision, trashURL: trashURL))
-        return true
+    /// Moves a file to the Trash and returns where it ended up.
+    nonisolated private static func trash(_ item: SortItem) throws -> URL? {
+        do {
+            var resulting: NSURL?
+            try FileManager.default.trashItem(at: item.url, resultingItemURL: &resulting)
+            return resulting as URL?
+        } catch {
+            throw FileProblem(errorDescription: "“\(item.name)” couldn’t be moved to the Trash. \(error.localizedDescription)")
+        }
     }
 
     private func advance(recording entry: HistoryEntry) {
@@ -507,7 +519,7 @@ final class SortSession {
                 if let index = skipped.lastIndex(where: { $0.id == item.id }) { skipped.remove(at: index) }
             case .delete:
                 do {
-                    try putBack(item, from: trashURL)
+                    try await runFileMove("Putting “\(item.name)” back…") { try Self.putBack(item, from: trashURL) }
                 } catch {
                     errorMessage = error.localizedDescription
                     return false
@@ -669,15 +681,7 @@ final class SortSession {
         case .keep, .skip:
             outcomes = items.map { _ in .success(nil) }
         case .delete:
-            outcomes = await runOnEach(items, "Moving \(Self.files(items.count)) to the Trash…") { item in
-                do {
-                    var resulting: NSURL?
-                    try FileManager.default.trashItem(at: item.url, resultingItemURL: &resulting)
-                    return resulting as URL?
-                } catch {
-                    throw FileProblem(errorDescription: "“\(item.name)” couldn’t be moved to the Trash. \(error.localizedDescription)")
-                }
-            }
+            outcomes = await runOnEach(items, "Moving \(Self.files(items.count)) to the Trash…") { try Self.trash($0) }
         case .move:
             guard let folder else { return }
             outcomes = await runOnEach(items, "Moving \(Self.files(items.count)) to “\(folder.lastPathComponent)”…") { item in
@@ -862,7 +866,15 @@ final class SortSession {
         let task = Task.detached(priority: .userInitiated) { try move() }
         fileMoveStatus = status
         fileMove = Task.detached { _ = try await task.value }
-        defer { fileMove = nil }
+        let showing = Task {
+            try await Task.sleep(for: .seconds(0.3))
+            isBusy = true
+        }
+        defer {
+            showing.cancel()
+            fileMove = nil
+            if isBusy { isBusy = false }
+        }
         return try await task.value
     }
 
@@ -1357,7 +1369,7 @@ final class SortSession {
     /// Brings a file back from the Trash from the session trash list. It then counts as kept.
     func restore(_ file: TrashedFile) {
         do {
-            try putBack(file.item, from: file.trashURL)
+            try Self.putBack(file.item, from: file.trashURL)
         } catch {
             errorMessage = error.localizedDescription
             return
@@ -1373,9 +1385,9 @@ final class SortSession {
         }
     }
 
-    private func putBack(_ item: SortItem, from trashURL: URL?) throws {
+    nonisolated private static func putBack(_ item: SortItem, from trashURL: URL?) throws {
         guard let trashURL else { throw RestoreError.noTrashLocation(item.name) }
-        try Self.putBack(item, from: trashURL, ifMissing: .missing(item.name))
+        try putBack(item, from: trashURL, ifMissing: .missing(item.name))
     }
 
     /// Returns a file to where it was found, unless something else has taken its place.

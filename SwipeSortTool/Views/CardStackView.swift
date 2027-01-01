@@ -5,12 +5,9 @@ struct CardStackView: View {
     @Environment(SortSession.self) private var session
     @State private var offset: CGSize = .zero
     @State private var isAnimating = false
-    @State private var stackSize: CGSize = .zero
     @State private var queued: [Swipe] = []
     /// The folder a card is flying to.
     @State private var flightFolder: URL?
-    /// The stack's frame in its window, to tell whether a trackpad swipe happens over the card.
-    @State private var stackFrame: CGRect = .zero
     @State private var scroll = ScrollSwipeTracker()
     @AppStorage(SettingsKey.trackpadSwipeFingers) private var trackpadFingers: TrackpadSwipeFingers = .two
     @AppStorage(SettingsKey.mouseSwipeFingers) private var mouseFingers: MouseSwipeFingers = .one
@@ -45,8 +42,7 @@ struct CardStackView: View {
         }
         .frame(maxWidth: 980, maxHeight: .infinity)
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
-            stackFrame = $0
-            stackSize = $0.size
+            scroll.stackFrame = $0
         }
         .background(WindowReader { scroll.window = $0 })
         .onAppear {
@@ -226,7 +222,7 @@ struct CardStackView: View {
               window.attachedSheet == nil, let content = window.contentView else { return false }
         let local = content.convert(point, from: nil)
         let topLeft = CGPoint(x: local.x, y: content.isFlipped ? local.y : content.bounds.height - local.y)
-        return stackFrame.contains(topLeft)
+        return scroll.stackFrame.contains(topLeft)
     }
 
     // MARK: Swipes followed from finger contacts
@@ -423,8 +419,8 @@ struct CardStackView: View {
     // MARK: Animations
 
     private func flyTarget(for decision: Decision) -> CGSize {
-        let width = max(stackSize.width, 700) * 1.35
-        let height = max(stackSize.height, 600) * 1.35
+        let width = max(scroll.stackFrame.width, 700) * 1.35
+        let height = max(scroll.stackFrame.height, 600) * 1.35
         switch decision {
         case .keep: return CGSize(width: width, height: offset.height + 60)
         case .delete: return CGSize(width: -width, height: offset.height + 60)
@@ -470,6 +466,8 @@ struct CardStackView: View {
         } completion: {
             if let flightFolder {
                 Task { land(succeeded: await session.moveCurrent(to: flightFolder)) }
+            } else if decision == .delete {
+                Task { land(succeeded: await session.trashCurrent()) }
             } else {
                 land(succeeded: session.decide(decision))
             }
@@ -618,6 +616,9 @@ private final class ScrollSwipeTracker {
 
     var monitor: Any?
     weak var window: NSWindow?
+    /// The stack's frame in its window, to tell whether a trackpad swipe happens over the card.
+    /// Kept here rather than as state, so the cards aren't redrawn whenever it changes.
+    var stackFrame = CGRect.zero
     var state = State.idle
     var touchState = TouchState.idle
     var touchKind = TouchDevices.Kind.trackpad
