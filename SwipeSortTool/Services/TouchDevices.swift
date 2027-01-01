@@ -32,10 +32,16 @@ final class TouchDevices: @unchecked Sendable {
 
     private(set) var isAvailable = false
 
+    /// Starts and stops the devices, in order and off the main thread, as both can take a while.
+    private let control = DispatchQueue(label: "TouchDevices", qos: .userInitiated)
+    /// The devices being read, kept alive while they are. Used only on `control`.
+    private var deviceList: CFArray?
+
+    /// Guards what follows, which every frame needs. It must never be held while calling
+    /// MultitouchSupport: stopping a device waits for the frame it is delivering, so a frame
+    /// waiting for this lock would leave both waiting forever.
     private let lock = NSLock()
     private var devices: [UnsafeMutableRawPointer: (kind: Kind, surface: CGSize)] = [:]
-    private var deviceList: CFArray?
-    private var isRunning = false
     /// Fingers last seen on each kind of device, and when.
     private var latest: [Kind: (count: Int, time: TimeInterval)] = [:]
     /// Devices whose frames go to `onFrame`. Every other frame only updates `fingers(on:)`,
@@ -88,9 +94,15 @@ final class TouchDevices: @unchecked Sendable {
 
     /// Starts listening to every trackpad and Magic Mouse connected now.
     func startListening() {
-        lock.lock()
-        defer { lock.unlock() }
-        guard isAvailable, !isRunning, let list = createList?()?.takeRetainedValue() else { return }
+        control.async { self.startDevices() }
+    }
+
+    func stopListening() {
+        control.async { self.stopDevices() }
+    }
+
+    private func startDevices() {
+        guard isAvailable, deviceList == nil, let list = createList?()?.takeRetainedValue() else { return }
         var found: [UnsafeMutableRawPointer: (kind: Kind, surface: CGSize)] = [:]
         for index in 0..<CFArrayGetCount(list) {
             guard let raw = CFArrayGetValueAtIndex(list, index) else { continue }
@@ -103,29 +115,34 @@ final class TouchDevices: @unchecked Sendable {
             let surface = CGSize(width: max(Double(width) / 100, 1), height: max(Double(height) / 100, 1))
             found[device] = (Self.magicMouseFamilies.contains(family) ? .magicMouse : .trackpad, surface)
         }
-        devices = found
         deviceList = list
-        latest = [:]
+        lock.withLock {
+            devices = found
+            latest = [:]
+            deliveredFingers = [:]
+        }
         for device in found.keys {
             register?(device, contactFrameCallback)
             _ = start?(device, 0)
         }
-        isRunning = true
     }
 
-    func stopListening() {
-        lock.lock()
-        defer { lock.unlock() }
-        guard isRunning else { return }
-        for device in devices.keys {
+    private func stopDevices() {
+        guard deviceList != nil else { return }
+        // Frames that still come are dropped, as their device isn't known any more.
+        let stopping = lock.withLock {
+            defer {
+                devices = [:]
+                latest = [:]
+                deliveredFingers = [:]
+            }
+            return Array(devices.keys)
+        }
+        for device in stopping {
             unregister?(device, contactFrameCallback)
             _ = stop?(device)
         }
-        devices = [:]
         deviceList = nil
-        latest = [:]
-        deliveredFingers = [:]
-        isRunning = false
     }
 
     /// Chooses which devices' frames reach `onFrame`; pass none while the app is in the background.
@@ -148,7 +165,7 @@ final class TouchDevices: @unchecked Sendable {
     var isListening: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return isRunning && !devices.isEmpty
+        return !devices.isEmpty
     }
 
     fileprivate func receive(device: UnsafeMutableRawPointer?, touches: UnsafeMutableRawPointer?, count: Int32) {
