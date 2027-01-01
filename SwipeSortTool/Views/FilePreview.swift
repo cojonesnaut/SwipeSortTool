@@ -487,6 +487,8 @@ private struct LivePreview: View {
     }
 }
 
+/// The project's linker flags name AVKit, which SwiftUI's player needs but doesn't load. Importing it
+/// isn't enough: nothing here uses it directly, so it is left out, and opening a video crashes.
 private struct VideoLivePreview: View {
     let url: URL
     @State private var player: AVPlayer?
