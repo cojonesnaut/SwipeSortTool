@@ -20,14 +20,6 @@ final class SortSession {
         case duplicates
     }
 
-    struct TrashedFile: Identifiable {
-        let item: SortItem
-        /// Where the file ended up inside the Trash, used to put it back.
-        let trashURL: URL?
-        let date: Date
-        var id: UUID { item.id }
-    }
-
     /// A file moved into a pinned folder.
     struct MovedFile: Identifiable {
         let item: SortItem
@@ -103,6 +95,7 @@ final class SortSession {
 
     enum RestoreError: LocalizedError {
         case missing(String)
+        case missingDisk(String)
         case missingFromFolder(String, folder: String)
         case missingRenamed(String)
         case occupied(String)
@@ -111,6 +104,7 @@ final class SortSession {
         var errorDescription: String? {
             switch self {
             case .missing(let name): "“\(name)” is no longer in the Trash. It may have been emptied."
+            case .missingDisk(let name): "“\(name)” is in the Trash of a disk that isn’t connected. Connect the disk to put it back."
             case let .missingFromFolder(name, folder): "“\(name)” is no longer in “\(folder)”, so it can’t be put back."
             case .missingRenamed(let name): "“\(name)” can’t be found, so it can’t get its old name back."
             case .occupied(let name): "A file named “\(name)” already exists in its original folder."
@@ -130,6 +124,9 @@ final class SortSession {
     private(set) var position = 0
     private(set) var kept: [SortItem] = []
     private(set) var trashed: [TrashedFile] = []
+    /// Every file moved to the Trash that is still there, from earlier sessions too. Demo files
+    /// aren't included.
+    private(set) var inTrash: [TrashedFile] = []
     private(set) var skipped: [SortItem] = []
     private(set) var moved: [MovedFile] = []
     private(set) var history: [HistoryEntry] = []
@@ -170,7 +167,7 @@ final class SortSession {
     var swipeRequest: SwipeRequest?
     var undoRequest: UUID?
     var liveItemID: UUID?
-    var showTrashPanel = false
+    var showTrashPanel = false { didSet { if showTrashPanel, !oldValue { checkTrash() } } }
     var showSettings = false
     var errorMessage: String?
     var showAllOffer: ShowAllOffer?
@@ -193,6 +190,7 @@ final class SortSession {
     init() {
         recentFolders = Self.loadRecents()
         pinnedFolders = Self.loadPinned()
+        loadTrash()
     }
 
     // MARK: Derived values
@@ -206,6 +204,8 @@ final class SortSession {
     var remaining: Int { max(queue.count - position, 0) }
     var keptBytes: Int64 { kept.reduce(0) { $0 + $1.size } }
     var trashedBytes: Int64 { trashed.reduce(0) { $0 + $1.item.size } }
+    /// What the Trash panel lists. Beside the demo files it's only those, so no real file is among them.
+    var trashList: [TrashedFile] { isDemo ? trashed : inTrash }
     var movedBytes: Int64 { moved.reduce(0) { $0 + $1.item.size } }
     var skippedBytes: Int64 { skipped.reduce(0) { $0 + $1.size } }
     /// Files set aside plus any not reached when the session was finished early.
@@ -1355,26 +1355,71 @@ final class SortSession {
 
     // MARK: Trash
 
+    private func loadTrash() {
+        Task {
+            let found = await Task.detached(priority: .userInitiated) { TrashLog.load() }.value
+            let known = Set(inTrash.map(\.id))
+            inTrash = found.filter { !known.contains($0.id) } + inTrash
+        }
+    }
+
+    /// Takes files off the list that were emptied from the Trash or put back in Finder.
+    func checkTrash() {
+        let files = inTrash
+        guard !files.isEmpty else { return }
+        Task {
+            let gone = await Task.detached(priority: .userInitiated) { TrashLog.gone(in: files) }.value
+            guard !gone.isEmpty else { return }
+            // One put back and moved to the Trash again meanwhile has another date.
+            let ids = Set(inTrash.filter { gone[$0.id] == $0.date }.map(\.id))
+            guard !ids.isEmpty else { return }
+            inTrash.removeAll { ids.contains($0.id) }
+            TrashLog.remove(Array(ids))
+        }
+    }
+
     private func addTrashed(_ files: [(item: SortItem, trashURL: URL?)]) {
-        trashed += files.map { TrashedFile(item: $0.item, trashURL: $0.trashURL, date: .now) }
-        if !isDemo { freedInAll.add(files.map(\.item.size)) }
+        let files = files.map { TrashedFile(item: $0.item, trashURL: $0.trashURL, whileSorting: scanKind == .sort) }
+        trashed += files
+        guard !isDemo else { return }
+        inTrash += files
+        TrashLog.add(files)
+        freedInAll.add(files.map(\.item.size))
     }
 
     private func removeTrashed(_ ids: Set<UUID>) {
-        let sizes = trashed.filter { ids.contains($0.id) }.map(\.item.size)
-        trashed.removeAll { ids.contains($0.id) }
-        if !isDemo, !sizes.isEmpty { freedInAll.takeBack(sizes) }
+        var sizes: [UUID: Int64] = [:]
+        // The list can be long, so it is gone through once.
+        func isLeaving(_ file: TrashedFile) -> Bool {
+            guard ids.contains(file.id) else { return false }
+            sizes[file.id] = file.item.size
+            return true
+        }
+        trashed.removeAll(where: isLeaving)
+        guard !isDemo else { return }
+        inTrash.removeAll(where: isLeaving)
+        guard !sizes.isEmpty else { return }
+        TrashLog.remove(Array(sizes.keys))
+        freedInAll.takeBack(Array(sizes.values))
     }
 
-    /// Brings a file back from the Trash from the session trash list. It then counts as kept.
+    /// Brings a file back from the Trash from the Trash panel. It then counts as kept.
     func restore(_ file: TrashedFile) {
         do {
+            if file.isDiskMissing { throw RestoreError.missingDisk(file.item.name) }
+            if file.isGone { throw RestoreError.missing(file.item.name) }
             try Self.putBack(file.item, from: file.trashURL)
         } catch {
             errorMessage = error.localizedDescription
+            checkTrash()
             return
         }
+        let isFromThisSession = trashed.contains { $0.id == file.id }
         removeTrashed([file.id])
+        guard isFromThisSession else {
+            if file.whileSorting { _ = try? SortProgress.add([.init(item: file.item)]) }
+            return
+        }
         kept.append(file.item)
         rememberSorted([.init(item: file.item)])
         if let index = history.lastIndex(where: {

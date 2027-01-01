@@ -1,23 +1,32 @@
 import SwiftUI
 
-/// The panel on the right listing every file moved to the Trash in this session, with Put Back.
+/// The panel on the right listing the files moved to the Trash that are still there, with Put Back.
 struct TrashPanel: View {
     static let usualWidth: CGFloat = 310
     static let widths: ClosedRange<CGFloat> = 270...420
 
     @Environment(SortSession.self) private var session
+    /// How many rows there are so far. Making a screenful takes several frames, which would hold up
+    /// the panel as it slides in, so they come once it has, a few with every frame.
+    @State private var rowCount = 0
+    /// More rows than fit in the tallest window.
+    private static let screenful = 48
+    /// Changes when a file is put back, to close the gap it leaves.
+    @State private var putBack: UUID?
 
     var body: some View {
+        let files = session.trashList
+
         VStack(spacing: 0) {
-            if session.trashed.isEmpty {
+            if files.isEmpty {
                 ContentUnavailableView(
                     "Nothing in the Trash yet",
                     systemImage: "trash",
-                    description: Text("Files you swipe left are listed here, so you can put them back.")
+                    description: Text("Files you swipe left are listed here until you empty the Trash, so you can put them back.")
                 )
                 .frame(maxHeight: .infinity)
             } else {
-                Text("\(session.trashed.count) \(session.trashed.count == 1 ? "file" : "files") · \(Formatting.bytes(session.trashedBytes))")
+                Text("\(files.count.formatted()) \(files.count == 1 ? "file" : "files") · \(Formatting.bytes(files.reduce(0) { $0 + $1.item.size }))")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -25,11 +34,12 @@ struct TrashPanel: View {
                     .padding(.vertical, 8)
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        ForEach(session.trashed.reversed()) { file in
-                            TrashRow(file: file)
+                        ForEach(files.suffix(rowCount).reversed()) { file in
+                            TrashRow(file: file) { restore(file) }
                         }
                     }
                     .padding(.horizontal, 16)
+                    .animation(.smooth(duration: 0.25), value: putBack)
                 }
             }
 
@@ -50,13 +60,29 @@ struct TrashPanel: View {
                 .ignoresSafeArea()
         }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Session Trash")
+        .accessibilityLabel("Trash panel")
+        .task {
+            try? await Task.sleep(for: .seconds(0.3))
+            while rowCount < min(session.trashList.count, Self.screenful), !Task.isCancelled {
+                rowCount += 2
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            rowCount = .max
+        }
+    }
+
+    /// Only the list is animated. In an animation around the change, the whole window would be drawn
+    /// again for every step of it.
+    private func restore(_ file: TrashedFile) {
+        putBack = file.id
+        session.restore(file)
     }
 }
 
 private struct TrashRow: View {
     @Environment(SortSession.self) private var session
-    let file: SortSession.TrashedFile
+    let file: TrashedFile
+    let putBack: () -> Void
     @State private var thumbnail: NSImage?
 
     var body: some View {
@@ -88,9 +114,7 @@ private struct TrashRow: View {
 
             Spacer(minLength: 4)
 
-            Button {
-                withAnimation { session.restore(file) }
-            } label: {
+            Button(action: putBack) {
                 Image(systemName: "arrow.uturn.backward.circle.fill")
                     .font(.title2)
                     .symbolRenderingMode(.hierarchical)
@@ -107,7 +131,7 @@ private struct TrashRow: View {
         .overlay(alignment: .bottom) { Divider().opacity(0.6) }
         .contentShape(.rect)
         .contextMenu {
-            Button("Put Back") { session.restore(file) }
+            Button("Put Back", action: putBack)
             Button("Show in Trash") { session.reveal(file) }
         }
         .task(id: file.id) {

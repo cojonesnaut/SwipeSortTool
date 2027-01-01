@@ -25,6 +25,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Updater.shared.start()
     }
 
+    /// The Trash may have been emptied in Finder.
+    func applicationDidBecomeActive(_ notification: Notification) { session?.checkTrash() }
+
+    func applicationWillTerminate(_ notification: Notification) { TrashLog.finish() }
+
     /// Waits for a file still on its way to another disk, so no half-copied file is left there.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let move = session?.fileMove else { return .terminateNow }
@@ -127,7 +132,7 @@ struct SortCommands: Commands {
         }
 
         CommandGroup(before: .toolbar) {
-            Button("Show Session Trash") { session.showTrashPanel.toggle() }
+            Button("Show Trash Panel") { session.showTrashPanel.toggle() }
                 .keyboardShortcut("t", modifiers: [.command, .option])
             Divider()
         }

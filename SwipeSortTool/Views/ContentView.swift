@@ -133,9 +133,9 @@ struct ContentView: View {
             Button {
                 session.showTrashPanel.toggle()
             } label: {
-                Label("Session Trash", systemImage: session.trashed.isEmpty ? "trash" : "trash.fill")
+                Label("Trash Panel", systemImage: session.trashList.isEmpty ? "trash" : "trash.fill")
             }
-            .help("Files moved to the Trash in this session (⌥⌘T)")
+            .help("Files you moved to the Trash (⌥⌘T)")
         }
 
         ToolbarSpacer(.fixed, placement: .primaryAction)

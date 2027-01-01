@@ -44,7 +44,7 @@ struct DuplicatesView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Each copy is checked against one that stays before it moves. You can put them back from the session trash list or from Finder’s Trash.")
+            Text("Each copy is checked against one that stays before it moves. You can put them back from the Trash panel or from Finder’s Trash.")
         }
     }
 
@@ -309,7 +309,7 @@ private struct NoDuplicatesView: View {
                         Button {
                             session.showTrashPanel = true
                         } label: {
-                            Label("Review Session Trash", systemImage: "trash")
+                            Label("Review Trash", systemImage: "trash")
                         }
                         .buttonStyle(.glass)
                     }

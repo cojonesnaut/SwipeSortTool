@@ -38,7 +38,7 @@ enum Decision: String, Sendable, Hashable {
 }
 
 /// Broad category of a file, used to choose how it is previewed.
-enum FileKind: String, Sendable, Hashable {
+enum FileKind: String, Sendable, Hashable, Codable {
     case image
     case animatedImage
     case video
@@ -101,7 +101,7 @@ enum FileKind: String, Sendable, Hashable {
 }
 
 /// One file waiting to be sorted.
-struct SortItem: Identifiable, Hashable, Sendable {
+struct SortItem: Identifiable, Hashable, Sendable, Codable {
     let id: UUID
     private(set) var url: URL
     /// Folder path shown on the card, relative to the folder being sorted.
@@ -120,7 +120,7 @@ struct SortItem: Identifiable, Hashable, Sendable {
 
     var name: String { url.lastPathComponent }
 
-    struct Original: Hashable, Sendable {
+    struct Original: Hashable, Sendable, Codable {
         let url: URL
         let folder: String
         var name: String { url.lastPathComponent }
