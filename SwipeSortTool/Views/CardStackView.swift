@@ -114,8 +114,8 @@ struct CardStackView: View {
 
     // MARK: Keys
 
-    /// Takes the arrow and number keys before the menu, which has them too. When menu keys come
-    /// quickly, macOS makes the app sleep a moment at each of them, and the cards stand still.
+    /// Takes the arrow and number keys and Space before the menu, which has them too. When menu keys
+    /// come quickly, macOS makes the app sleep a moment at each of them, and the cards stand still.
     private func installKeyMonitor() {
         guard scroll.keyMonitor == nil else { return }
         scroll.keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
@@ -132,10 +132,18 @@ struct CardStackView: View {
     /// Whether the event decided about the card. Anything else is left to the menu and to whatever
     /// is being typed.
     private func takesKey(_ event: NSEvent) -> Bool {
-        guard let window = scroll.window, event.window === window, window.attachedSheet == nil,
-              event.modifierFlags.isDisjoint(with: [.command, .option, .control, .shift]),
-              session.takesRequests, !session.isRenaming, !session.wantsRename, !session.wantsSimilar,
-              let swipe = swipe(for: event) else { return false }
+        guard let window = scroll.window, event.window === window, window.attachedSheet == nil else { return false }
+        if event.specialKey == .tab || event.specialKey == .backTab { scroll.choseFocus = true }
+        guard event.modifierFlags.isDisjoint(with: [.command, .option, .control, .shift]),
+              session.takesRequests, !session.isRenaming, !session.wantsRename, !session.wantsSimilar else { return false }
+        if event.characters == " " {
+            // With keyboard navigation on, macOS gives a button the focus by itself: the one that goes
+            // back, or a video's Pause. Space presses it only if Tab was used to get there.
+            if scroll.choseFocus, window.firstResponder !== window { return false }
+            if !event.isARepeat { session.toggleLivePreview() }
+            return true
+        }
+        guard let swipe = swipe(for: event) else { return false }
         // A key held down goes on from card to card, and stops when it is let go.
         if event.isARepeat, isAnimating { return true }
         fly(swipe.decision, to: swipe.folder)
@@ -660,6 +668,8 @@ private final class ScrollSwipeTracker {
 
     var monitor: Any?
     var keyMonitor: Any?
+    /// Whether Tab was pressed since the cards came up, to move the keyboard focus.
+    var choseFocus = false
     weak var window: NSWindow?
     /// The stack's frame in its window, to tell whether a trackpad swipe happens over the card.
     /// Kept here rather than as state, so the cards aren't redrawn whenever it changes.
