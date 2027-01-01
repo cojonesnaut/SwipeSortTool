@@ -3,9 +3,9 @@ import Foundation
 /// Live finger contacts from the trackpad and the Magic Mouse.
 ///
 /// macOS has no public way to see the fingers on a Magic Mouse, or to tell three fingers on a
-/// trackpad from two, so this reads them through Apple's private MultitouchSupport framework,
-/// as gesture tools such as BetterGlideTool do. It is loaded at runtime: if a future macOS
-/// changes or removes it, `isAvailable` is false and only scroll-based swipes work.
+/// trackpad from two, so this reads them through Apple's private MultitouchSupport framework.
+/// It is loaded at runtime: if a future macOS changes or removes it, `isAvailable` is false and
+/// only scroll-based swipes work.
 final class TouchDevices: @unchecked Sendable {
     enum Kind: Sendable { case trackpad, magicMouse }
 
