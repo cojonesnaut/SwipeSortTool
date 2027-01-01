@@ -253,7 +253,7 @@ private struct DuplicateRow: View {
         }
         .animation(.snappy(duration: 0.2), value: marked)
         .task(id: item.id) {
-            thumbnail = await PreviewCache.shared.image(for: item, size: .thumbnail)
+            if let image = await PreviewCache.shared.rowImage(for: item) { thumbnail = image }
         }
     }
 

@@ -146,8 +146,8 @@ private struct TrashRow: View {
             Button("Show in Trash") { session.reveal(file) }
         }
         .task(id: file.id) {
-            if let url = file.trashURL {
-                thumbnail = await PreviewCache.shared.image(for: file.item, at: url, size: .thumbnail)
+            if let url = file.trashURL, let image = await PreviewCache.shared.rowImage(for: file.item, at: url) {
+                thumbnail = image
             }
         }
     }

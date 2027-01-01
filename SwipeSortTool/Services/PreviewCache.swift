@@ -19,6 +19,8 @@ final class PreviewCache {
     private let backdrops = NSCache<NSString, NSImage>()
     private var inflight: [String: Task<NSImage?, Never>] = [:]
     private var backdropsInflight: [String: Task<NSImage?, Never>] = [:]
+    /// How many pictures are being made for the rows of a list.
+    private var rowImages = 0
 
     private init() {
         // Card images are about 12 MB each, so the cache is bounded by memory, not by count.
@@ -80,6 +82,20 @@ final class PreviewCache {
         }
         // The plain icon isn't kept, so the real picture is looked for again next time.
         return result ?? NSWorkspace.shared.icon(forFile: url.path)
+    }
+
+    /// The preview of `item` for a row of a list, or nil if the row scrolled away before its turn.
+    /// In a fast scroll hundreds of rows go by, and making a picture for each would take every
+    /// processor core from the scrolling.
+    func rowImage(for item: SortItem, at location: URL? = nil) async -> NSImage? {
+        if let hit = cached(item, size: .thumbnail) { return hit }
+        // A row that only flies past is gone before this is over.
+        try? await Task.sleep(for: .milliseconds(80))
+        while rowImages >= 3, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(15)) }
+        guard !Task.isCancelled else { return nil }
+        rowImages += 1
+        defer { rowImages -= 1 }
+        return await image(for: item, at: location, size: .thumbnail)
     }
 
     /// A small, already blurred copy of a card image to fill the space around a photo.
